@@ -25,13 +25,16 @@ STEPS = 8
 SIZE = (320, 240)
 SPEED = np.array([50] * 5 + [48])
 LEAD = np.array([6] * 5 + [9])
+PROPOSAL_LIMIT = np.array([15] * 5 + [20])
 START_TOLERANCE = np.array([2.5] * 5 + [5])
 MAX_FRAME_AGE = 0.15
 MAX_FRAME_SKEW = 0.05
 MAX_INFERENCE = 0.25
 RETURN_SPEED = np.array([12] * 5 + [10])
-RETURN_TRAVEL = np.array([65] * 5 + [15])
+DIRECT_RETURN_TRAVEL = np.array([65] * 5 + [15])
 RETURN_TOLERANCE = np.array([1.0] * 5 + [1.5])
+DEMO_RETURN_MATCH = 4
+MAX_RETURN_SECONDS = 60
 
 
 def joint_list(mask):
@@ -356,9 +359,27 @@ def inset_pose(pose, limits):
     return np.clip(pose, low + margin, high - margin)
 
 
+def check_proposal(proposal, measured):
+    outside = np.abs(proposal - measured) > PROPOSAL_LIMIT
+    if outside.any():
+        details = ", ".join(
+            f"{name} {actual:.1f} → {target:.1f}{unit} (max change {limit:g}{unit})"
+            for name, actual, target, unit, limit, reject in zip(
+                JOINTS,
+                measured,
+                proposal,
+                ["°"] * 5 + [" pp"],
+                PROPOSAL_LIMIT,
+                outside,
+                strict=True,
+            )
+            if reject
+        )
+        raise RuntimeError(f"Fresh policy goal is too far from the measured pose: {details}.")
+
+
 def safe_goal(proposal, previous, measured):
-    if np.any(np.abs(proposal - measured) > [15] * 5 + [20]):
-        raise RuntimeError("Policy goal is too far from the measured arm pose.")
+    check_proposal(proposal, measured)
     near = np.clip(proposal, measured - LEAD, measured + LEAD)
     return previous + np.clip(near - previous, -SPEED * PERIOD, SPEED * PERIOD)
 
@@ -372,6 +393,7 @@ def rollout(arm, cameras, policy, previous, worker, stopped, seconds, finish=Non
     started = tick = last_camera = next_check = clock()
     expires = started + seconds
     sent = 0
+    replans = 0
     reason = "Time limit"
     clipped = np.zeros(len(JOINTS), dtype=bool)
     while not stopped.is_set() and clock() < expires:
@@ -404,6 +426,9 @@ def rollout(arm, cameras, policy, previous, worker, stopped, seconds, finish=Non
             continue
         last_camera = now
         history.append((measured, frames))
+        if actions and np.any(np.abs(actions[0] - measured) > PROPOSAL_LIMIT):
+            actions.clear()
+            replans += 1
         if not actions:
             if pending is None:
                 if len(history) == policy.history:
@@ -426,6 +451,8 @@ def rollout(arm, cameras, policy, previous, worker, stopped, seconds, finish=Non
         previous = arm.write_goals(goal)
         sent += 1
     print(f"{'Operator stop' if stopped.is_set() else reason}; {sent} actions sent.")
+    if replans:
+        print(f"Replanned early {replans} time(s) because the next queued goal was too far.")
     if clipped.any():
         print(f"Position limits clipped predictions for: {joint_list(clipped)}.")
 
@@ -524,18 +551,65 @@ def load_rest(arm, path):
     return inset_pose(target, arm.limits)
 
 
-def check_return_travel(origin, target):
-    outside = np.abs(target - origin) > RETURN_TRAVEL
-    if outside.any():
-        raise RuntimeError(f"Too far for a direct return: {joint_list(outside)}.")
+def leg_times(points):
+    return np.max(np.abs(np.diff(points, axis=0)) / RETURN_SPEED, axis=1)
 
 
-def move_to_pose(arm, origin, target, stopped, *, expected, tolerance):
-    check_return_travel(origin, target)
-    delta = target - origin
-    steps = max(1, int(np.ceil(1.5 * np.max(np.abs(delta) / RETURN_SPEED) / PERIOD)))
+def recorded_return(reference, origin, target, limits):
+    import pyarrow.parquet as pq
+
+    columns = ["episode_index", "frame_index", STATE]
+    rows = pq.read_table(reference / "train" / "data", columns=columns)
+    rows = rows.sort_by([(column, "ascending") for column in columns[:2]])
+    episodes = rows["episode_index"].to_numpy()
+    frames = rows["frame_index"].to_numpy()
+    positions = np.asarray(rows[STATE].to_pylist())
+    if positions.shape != (len(episodes), len(JOINTS)) or not np.isfinite(positions).all():
+        raise ValueError("The training poses for recorded return are invalid.")
+    poses = inset_pose(positions, limits)
+    poses[:, -1] = origin[-1]
+    best = None
+    for indices in np.split(np.arange(len(episodes)), np.flatnonzero(np.diff(episodes)) + 1):
+        if not len(indices) or not np.array_equal(frames[indices], np.arange(len(indices))):
+            continue
+        route = poses[indices]
+        gap = np.abs(route - origin)
+        matches = np.flatnonzero(gap[:, :-1].max(axis=1) <= DEMO_RETURN_MATCH)
+        if not len(matches):
+            continue
+        path_cost = np.r_[0.0, np.cumsum(leg_times(route))]
+        cost = path_cost[matches] + (gap[matches] / RETURN_SPEED).max(axis=1)
+        choice = int(np.argmin(cost))
+        frame = int(matches[choice])
+        duration = 1.5 * (cost[choice] + leg_times(np.stack((route[0], target)))[0])
+        if best is None or duration < best[0]:
+            best = (duration, int(episodes[indices[0]]), frame, route[: frame + 1][::-1])
+    if best is None:
+        raise RuntimeError(
+            "No recorded reset route matches this arm pose. Reposition with torque off first."
+        )
+    _, episode, frame, waypoints = best
+    return episode, frame, waypoints
+
+
+def return_goals(origin, target, via):
+    points = np.vstack((origin, via, target))
+    lengths = leg_times(points)
+    keep = np.r_[True, lengths > 1e-9]
+    times = np.r_[0.0, np.cumsum(lengths)][keep]
+    duration = 1.5 * times[-1]
+    if duration > MAX_RETURN_SECONDS:
+        raise RuntimeError("The recorded return is too long. Reposition with torque off first.")
+    steps = max(1, int(np.ceil(duration / PERIOD)))
+    ratio = np.arange(1, steps + 1) / steps
+    progress = ratio**2 * (3 - 2 * ratio) * times[-1]
+    return np.column_stack([np.interp(progress, times, joint) for joint in points[keep].T])
+
+
+def move_to_pose(arm, origin, goals, stopped, *, expected, tolerance):
+    steps = len(goals)
     previous = origin
-    deadline = time.perf_counter() + 15
+    deadline = time.perf_counter() + steps * PERIOD * 1.5 + 5
     for step in range(1, steps + 21):
         if stopped.wait(PERIOD):
             return
@@ -548,8 +622,7 @@ def move_to_pose(arm, origin, target, stopped, *, expected, tolerance):
         if time.perf_counter() >= deadline:
             break
         if step <= steps:
-            ratio = step / steps
-            previous = arm.write_goals(origin + (ratio**2 * (3 - 2 * ratio)) * delta)
+            previous = arm.write_goals(goals[step - 1])
         elif np.all(np.abs(expected - measured) <= tolerance):
             return
     error = np.abs(expected - measured)
@@ -564,7 +637,7 @@ def move_to_pose(arm, origin, target, stopped, *, expected, tolerance):
     raise RuntimeError(f"{message}: {details}." if details else f"{message}.")
 
 
-def run_return(arm, expected, label, confirmation, tolerance=RETURN_TOLERANCE):
+def run_return(arm, expected, label, confirmation, tolerance=RETURN_TOLERANCE, reference=None):
     arm.check_mode()
     origin = arm.read()
     arm.check_pose(origin)
@@ -572,10 +645,23 @@ def run_return(arm, expected, label, confirmation, tolerance=RETURN_TOLERANCE):
         print(f"Already within tolerance of the {label}. No move sent.")
         return
     target = inset_pose(expected, arm.limits)
-    check_return_travel(origin, target)
+    direct_excess = np.abs(target - origin) > DIRECT_RETURN_TRAVEL
+    recorded = direct_excess.any()
+    via = np.empty((0, len(JOINTS)))
+    if recorded:
+        if reference is None:
+            raise RuntimeError(f"Too far for a direct return to rest: {joint_list(direct_excess)}.")
+        episode, frame, via = recorded_return(reference, origin, target, arm.limits)
+    planned = return_goals(origin, target, via)
     print(f"{'Joint':<16}{'Measured':>10}{label.title():>14}")
     for name, measured, goal in zip(JOINTS, origin, target, strict=True):
         print(f"{name:<16}{measured:10.1f}{goal:14.1f}")
+    if recorded:
+        seconds = len(planned) * PERIOD
+        print(
+            f"Recorded reset: reverse route from training episode {episode}, frame {frame} (~{seconds:.0f}s)."
+        )
+        print("Clear the pickup and bowl areas: the arm retraces part of the demo.")
     if not sys.stdin.isatty():
         print("No motion. An interactive terminal is required to confirm the return.")
         return
@@ -590,12 +676,21 @@ def run_return(arm, expected, label, confirmation, tolerance=RETURN_TOLERANCE):
     def check_origin(measured):
         if np.any(np.abs(measured - origin) > RETURN_TOLERANCE):
             raise RuntimeError("The arm moved since the preview. Preview it again.")
-        check_return_travel(measured, target)
+        if recorded and np.any(np.abs(measured[:-1] - via[0, :-1]) > DEMO_RETURN_MATCH):
+            raise RuntimeError(
+                "The arm moved away from the recorded return route. Preview it again."
+            )
+        if not recorded and np.any(np.abs(measured - target) > DIRECT_RETURN_TRAVEL):
+            raise RuntimeError("The arm moved away from the direct return range. Preview it again.")
+        return_goals(measured, target, via)
 
     with motion_with_hold(arm) as stopped:
         latched = arm.arm(check_origin, stopped, speed=RETURN_SPEED, acceleration=60)
         print(f"Returning to the {label}. Press Ctrl-C to stop and hold.", flush=True)
-        move_to_pose(arm, latched, target, stopped, expected=expected, tolerance=tolerance)
+        if recorded:
+            via[:, -1] = latched[-1]
+        goals = return_goals(latched, target, via)
+        move_to_pose(arm, latched, goals, stopped, expected=expected, tolerance=tolerance)
     print("Return stopped." if stopped.is_set() else f"Reached the {label}. No automatic restart.")
 
 
@@ -657,7 +752,7 @@ def main():
     if args.return_to_rest or args.mode == "park":
         return_to = (load_rest(arm, rest_path), "rest pose", "PARK")
     elif args.return_to_start or args.mode == "reset":
-        return_to = (start, "demo start", "RESET", START_TOLERANCE)
+        return_to = (start, "demo start", "RESET", START_TOLERANCE, args.reference)
     if args.mode in {"park", "reset"}:
         with closing(arm):
             arm.connect()
@@ -689,6 +784,7 @@ def main():
             print(f"Trial not ready: {exc}")
         try:
             bounded = checked_chunk(actions, arm.limits, pose)
+            check_proposal(bounded[0], pose)
         except RuntimeError as exc:
             if args.mode == "trial":
                 raise

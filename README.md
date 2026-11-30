@@ -75,6 +75,9 @@ If auto-detection is ambiguous, use `--port`; if the views are wrong, use `--wor
    runner also stops after 30 seconds (`--seconds` can shorten it). The policy does not detect success.
    Small predictions past a nearby calibrated endpoint are clipped and reported. Large overshoots
    abort the trial; commanded positions never exceed the calibrated range.
+   If a later goal in a queued prediction is too far ahead of the measured arm, the runner skips it
+   and replans from fresh observations. An outlying first goal from a fresh prediction still stops
+   the trial. The speed and tracking limits apply to every command.
 4. **Reset:** By default, a stop holds the measured pose with torque on. Support the arm before
    switching off torque to reposition it. Reset the cube once the arm is safe, then launch the
    next trial yourself. Parking at rest doesn't move the arm to the demo start.
@@ -86,6 +89,9 @@ episode start for a repeatable reset between trials:
 
 - `bash try_policy.sh reset` previews the return to the demo start without loading a policy or cameras.
   It uses the same start tolerance as `trial` (2.5° per arm joint and 5 gripper percentage points).
+  For a longer reset, it can reverse a matching training trajectory instead of making a large
+  straight move. Clear the cube and bowl out of the sweep first. If no recorded starting pose
+  matches, support the arm and reposition with torque off before retrying.
 - `bash try_policy.sh trial diffusion --return-to-start` offers the same move after a normal finish.
   Press **Enter** when the cube lands, or wait for the timeout. **Ctrl-C** or a fault just stops and
   holds; neither starts a reset. Use `act` to test ACT instead.
@@ -95,9 +101,9 @@ episode start for a repeatable reset between trials:
   calibration and stored locally in `data/blue-cube/rest_pose.json`.
 
 Before typing `RESET` or `PARK`, verify the gripper is empty and the whole sweep is clear. This is a
-slow joint-space move, not collision avoidance. It refuses moves over 65° on any arm joint or 15
-percentage points on the gripper. Keep the motor cutoff in reach. **Ctrl-C** stops the move, and
-finishing holds the pose with torque on. There is no automatic restart.
+slow joint-space move, not collision avoidance. Direct moves (including parking) are limited to 65°
+on any arm joint and 15 percentage points on the gripper. Keep the motor cutoff in reach.
+**Ctrl-C** stops the move, and finishing holds the pose with torque on. There is no automatic restart.
 
 Use the same 20–30 resets for each policy, mixing familiar placements and new positions and angles
 inside the recorded area. Alternate policy order. Count a success only if the cube ends up in the
