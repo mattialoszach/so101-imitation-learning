@@ -49,14 +49,32 @@ HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 PYTORCH_ENABLE_MPS_FALLBACK=1 uv run --lo
   python evaluate_policy.py outputs/blue-cube-baselines/act/checkpoints/last/pretrained_model
 ```
 
-## Physical evaluation (supervised)
+## Try the saved policies
 
-Before enabling motor output, verify the live camera IDs and preview both views. Keep the same
-calibration, joint order, 20 Hz action cadence, degrees/percent units, and 320 × 240 RGB preprocessing.
-Reset the arm to the start of the trimmed data, not the parking pose. Use a controller that checks
-servo goals, limits motion and tracking error, and can stop independently of the policy. Start in
-the simulator where possible, and keep a physical power cutoff within reach during robot testing.
-This repository's commands never connect to or move the arm.
+With a sibling GhostPath checkout that supports policy trials, stop any other GhostPath instance
+before launching. Open GhostPath at `localhost:8765` and look for **Try a trained policy** after
+connecting. These commands load the two saved 20,000-step, 34-demo checkpoints:
+
+```sh
+bash try_policy.sh sim      # Simulator only for policy motion
+bash try_policy.sh preview  # SO-101 cameras and inference, no policy motor output
+bash try_policy.sh trial    # Opt in to supervised SO-101 policy motion
+```
+
+1. Start with `sim` to learn the controls; the synthetic views don't test blue-cube success.
+2. In `preview`, connect the calibrated SO-101 and select the same camera IDs and framing as in
+   training: `workspace` and `wrist`, both enabled for recording at 640 × 480. Leave torque off
+   if it is already off. Select a model and click **No-motion preview**. Open **Predicted first
+   goal** to inspect the six commands and inference time. Retry if the first pass is still warming up.
+3. In `trial`, clear the whole workspace, keep motor-power cutoff within reach and stay at the
+   controls. Set the cube and bowl. With torque on, use **Select demo start**, then separately
+   confirm **Return to start** if needed. The parking/rest pose is not the demonstrated task start.
+4. Click **No-motion preview**, then **Run one trial** and confirm. Use **Stop & hold** when the
+   cube lands in the bowl. Use **Stop motion** or **Esc** if anything looks wrong; use the physical
+   cutoff if needed. A 30-second timeout ends the trial, not a learned completion signal.
+5. The controller holds after a normal stop or timeout. It never auto-returns or starts another
+   trial. Once the arm is safe, reset the cube by hand, confirm the arm's return to the task start,
+   and run a new preview before the next trial.
 
 Use the same 20–30 resets for each policy, mixing familiar placements and new positions and angles
 inside the recorded area. Alternate policy order. Count a success only if the cube ends up in the
