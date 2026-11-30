@@ -85,6 +85,7 @@ The episodes begin in the task pose, not a separately recorded parking pose. Use
 episode start for a repeatable reset between trials:
 
 - `bash try_policy.sh reset` previews the return to the demo start without loading a policy or cameras.
+  It uses the same start tolerance as `trial` (2.5° per arm joint and 5 gripper percentage points).
 - `bash try_policy.sh trial diffusion --return-to-start` offers the same move after a normal finish.
   Press **Enter** when the cube lands, or wait for the timeout. **Ctrl-C** or a fault just stops and
   holds; neither starts a reset. Use `act` to test ACT instead.

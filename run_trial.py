@@ -530,7 +530,7 @@ def check_return_travel(origin, target):
         raise RuntimeError(f"Too far for a direct return: {joint_list(outside)}.")
 
 
-def move_to_pose(arm, origin, target, stopped):
+def move_to_pose(arm, origin, target, stopped, *, expected, tolerance):
     check_return_travel(origin, target)
     delta = target - origin
     steps = max(1, int(np.ceil(1.5 * np.max(np.abs(delta) / RETURN_SPEED) / PERIOD)))
@@ -550,18 +550,28 @@ def move_to_pose(arm, origin, target, stopped):
         if step <= steps:
             ratio = step / steps
             previous = arm.write_goals(origin + (ratio**2 * (3 - 2 * ratio)) * delta)
-        elif np.all(np.abs(target - measured) <= RETURN_TOLERANCE):
+        elif np.all(np.abs(expected - measured) <= tolerance):
             return
-    raise RuntimeError("The arm did not settle at the target pose in time.")
+    error = np.abs(expected - measured)
+    details = ", ".join(
+        f"{joint} {delta:.2f}{unit} away (limit {limit:g}{unit})"
+        for joint, delta, limit, unit in zip(
+            JOINTS, error, tolerance, ["°"] * 5 + [" pp"], strict=True
+        )
+        if delta > limit
+    )
+    message = "The arm did not settle at the target pose in time"
+    raise RuntimeError(f"{message}: {details}." if details else f"{message}.")
 
 
-def run_return(arm, target, label, confirmation):
+def run_return(arm, expected, label, confirmation, tolerance=RETURN_TOLERANCE):
     arm.check_mode()
     origin = arm.read()
     arm.check_pose(origin)
-    if np.all(np.abs(target - origin) <= RETURN_TOLERANCE):
-        print(f"Already at the {label}. No move sent.")
+    if np.all(np.abs(expected - origin) <= tolerance):
+        print(f"Already within tolerance of the {label}. No move sent.")
         return
+    target = inset_pose(expected, arm.limits)
     check_return_travel(origin, target)
     print(f"{'Joint':<16}{'Measured':>10}{label.title():>14}")
     for name, measured, goal in zip(JOINTS, origin, target, strict=True):
@@ -585,7 +595,7 @@ def run_return(arm, target, label, confirmation):
     with motion_with_hold(arm) as stopped:
         latched = arm.arm(check_origin, stopped, speed=RETURN_SPEED, acceleration=60)
         print(f"Returning to the {label}. Press Ctrl-C to stop and hold.", flush=True)
-        move_to_pose(arm, latched, target, stopped)
+        move_to_pose(arm, latched, target, stopped, expected=expected, tolerance=tolerance)
     print("Return stopped." if stopped.is_set() else f"Reached the {label}. No automatic restart.")
 
 
@@ -647,7 +657,7 @@ def main():
     if args.return_to_rest or args.mode == "park":
         return_to = (load_rest(arm, rest_path), "rest pose", "PARK")
     elif args.return_to_start or args.mode == "reset":
-        return_to = (inset_pose(start, arm.limits), "demo start", "RESET")
+        return_to = (start, "demo start", "RESET", START_TOLERANCE)
     if args.mode in {"park", "reset"}:
         with closing(arm):
             arm.connect()
