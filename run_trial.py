@@ -33,6 +33,9 @@ MAX_INFERENCE = 0.25
 RETURN_SPEED = np.array([12] * 5 + [10])
 DIRECT_RETURN_TRAVEL = np.array([65] * 5 + [15])
 RETURN_TOLERANCE = np.array([1.0] * 5 + [1.5])
+RETURN_LEAD = 3 * RETURN_TOLERANCE
+RETURN_PROGRESS = RETURN_TOLERANCE / 4
+RETURN_STALL_SECONDS = 2
 DEMO_RETURN_MATCH = 4
 MAX_RETURN_SECONDS = 60
 
@@ -606,35 +609,55 @@ def return_goals(origin, target, via):
     return np.column_stack([np.interp(progress, times, joint) for joint in points[keep].T])
 
 
+def return_joint_details(measured, goal, mask):
+    return ", ".join(
+        f"{joint} measured {position:.1f}{unit}, goal {target:.1f}{unit}"
+        for joint, position, target, unit, outside in zip(
+            JOINTS, measured, goal, ["°"] * 5 + ["%"], mask, strict=True
+        )
+        if outside
+    )
+
+
 def move_to_pose(arm, origin, goals, stopped, *, expected, tolerance):
-    steps = len(goals)
+    step = 0
     previous = origin
-    deadline = time.perf_counter() + steps * PERIOD * 1.5 + 5
-    for step in range(1, steps + 21):
-        if stopped.wait(PERIOD):
-            return
+    best_gap = np.full(len(JOINTS), np.inf)
+    started = time.perf_counter()
+    last_progress = np.full(len(JOINTS), started)
+    deadline = started + len(goals) * PERIOD * 2 + 5
+    while not stopped.wait(PERIOD):
         arm.verify()
         measured = arm.read()
         arm.check_pose(measured)
-        check_tracking(previous, measured, tolerance=3 * RETURN_TOLERANCE)
         if stopped.is_set():
             return
-        if time.perf_counter() >= deadline:
-            break
-        if step <= steps:
-            previous = arm.write_goals(goals[step - 1])
-        elif np.all(np.abs(expected - measured) <= tolerance):
+        drifted = np.abs(previous - measured) > RETURN_LEAD + RETURN_TOLERANCE
+        if drifted.any():
+            details = return_joint_details(measured, previous, drifted)
+            raise RuntimeError(f"Return tracking error: {details}.")
+        now = time.perf_counter()
+        settling = step == len(goals)
+        goal = expected if settling else goals[step]
+        gap = np.abs(goal - measured)
+        waiting = gap > (tolerance if settling else RETURN_LEAD)
+        if waiting.any():
+            progressed = gap <= best_gap - RETURN_PROGRESS
+            best_gap[progressed] = gap[progressed]
+            best_gap[~waiting] = np.inf
+            last_progress[progressed | ~waiting] = now
+            stalled = waiting & (now - last_progress >= RETURN_STALL_SECONDS)
+            if stalled.any():
+                details = return_joint_details(measured, previous, stalled)
+                raise RuntimeError(f"Return stalled: {details}. Check the arm before retrying.")
+        elif settling:
             return
-    error = np.abs(expected - measured)
-    details = ", ".join(
-        f"{joint} {delta:.2f}{unit} away (limit {limit:g}{unit})"
-        for joint, delta, limit, unit in zip(
-            JOINTS, error, tolerance, ["°"] * 5 + [" pp"], strict=True
-        )
-        if delta > limit
-    )
-    message = "The arm did not settle at the target pose in time"
-    raise RuntimeError(f"{message}: {details}." if details else f"{message}.")
+        if now >= deadline:
+            raise RuntimeError("The return ran out of time before reaching the target pose.")
+        if not waiting.any() and not stopped.is_set():
+            previous = arm.write_goals(goal)
+            step += 1
+            best_gap.fill(np.inf)
 
 
 def run_return(arm, expected, label, confirmation, tolerance=RETURN_TOLERANCE, reference=None):
@@ -659,7 +682,8 @@ def run_return(arm, expected, label, confirmation, tolerance=RETURN_TOLERANCE, r
     if recorded:
         seconds = len(planned) * PERIOD
         print(
-            f"Recorded reset: reverse route from training episode {episode}, frame {frame} (~{seconds:.0f}s)."
+            f"Recorded reset: reverse route from training episode {episode}, frame {frame} "
+            f"(~{seconds:.0f}s before any pauses)."
         )
         print("Clear the pickup and bowl areas: the arm retraces part of the demo.")
     if not sys.stdin.isatty():
@@ -686,7 +710,10 @@ def run_return(arm, expected, label, confirmation, tolerance=RETURN_TOLERANCE, r
 
     with motion_with_hold(arm) as stopped:
         latched = arm.arm(check_origin, stopped, speed=RETURN_SPEED, acceleration=60)
-        print(f"Returning to the {label}. Press Ctrl-C to stop and hold.", flush=True)
+        print(
+            f"Returning to the {label} at the arm's pace. Press Ctrl-C to stop and hold.",
+            flush=True,
+        )
         if recorded:
             via[:, -1] = latched[-1]
         goals = return_goals(latched, target, via)

@@ -90,8 +90,9 @@ episode start for a repeatable reset between trials:
 - `bash try_policy.sh reset` previews the return to the demo start without loading a policy or cameras.
   It uses the same start tolerance as `trial` (2.5° per arm joint and 5 gripper percentage points).
   For a longer reset, it can reverse a matching training trajectory instead of making a large
-  straight move. Clear the cube and bowl out of the sweep first. If no recorded starting pose
-  matches, support the arm and reposition with torque off before retrying.
+  straight move. The return waits for the motors to catch up and reports which joint stops making
+  progress if it stalls. Clear the cube and bowl out of the sweep first. If no recorded starting
+  pose matches, support the arm and reposition with torque off before retrying.
 - `bash try_policy.sh trial diffusion --return-to-start` offers the same move after a normal finish.
   Press **Enter** when the cube lands, or wait for the timeout. **Ctrl-C** or a fault just stops and
   holds; neither starts a reset. Use `act` to test ACT instead.
