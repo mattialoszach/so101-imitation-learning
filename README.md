@@ -75,9 +75,28 @@ If auto-detection is ambiguous, use `--port`; if the views are wrong, use `--wor
    runner also stops after 30 seconds (`--seconds` can shorten it). The policy does not detect success.
    Small predictions past a nearby calibrated endpoint are clipped and reported. Large overshoots
    abort the trial; commanded positions never exceed the calibrated range.
-4. **Reset:** A normal stop holds the measured pose with torque on. There is no automatic return
-   or restart. Support the arm before switching off torque to reposition it. Reset the cube once
-   the arm is safe, then launch the next trial yourself.
+4. **Reset:** By default, a stop holds the measured pose with torque on. Support the arm before
+   switching off torque to reposition it. Reset the cube once the arm is safe, then launch the
+   next trial yourself. Parking at rest doesn't move the arm to the demo start.
+
+### Optional reset and parking
+
+The episodes begin in the task pose, not a separately recorded parking pose. Use the median training
+episode start for a repeatable reset between trials:
+
+- `bash try_policy.sh reset` previews the return to the demo start without loading a policy or cameras.
+- `bash try_policy.sh trial diffusion --return-to-start` offers the same move after a normal finish.
+  Press **Enter** when the cube lands, or wait for the timeout. **Ctrl-C** or a fault just stops and
+  holds; neither starts a reset. Use `act` to test ACT instead.
+- For a separate parking pose, place the arm at rest and run `bash try_policy.sh save-rest`, then
+  type `SAVE`. This only reads the encoders. Use `bash try_policy.sh park` for that target, or
+  `--return-to-rest` instead of `--return-to-start` in a trial. The saved pose is tied to the
+  calibration and stored locally in `data/blue-cube/rest_pose.json`.
+
+Before typing `RESET` or `PARK`, verify the gripper is empty and the whole sweep is clear. This is a
+slow joint-space move, not collision avoidance. It refuses moves over 65° on any arm joint or 15
+percentage points on the gripper. Keep the motor cutoff in reach. **Ctrl-C** stops the move, and
+finishing holds the pose with torque on. There is no automatic restart.
 
 Use the same 20–30 resets for each policy, mixing familiar placements and new positions and angles
 inside the recorded area. Alternate policy order. Count a success only if the cube ends up in the

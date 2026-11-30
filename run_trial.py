@@ -4,12 +4,14 @@ import argparse
 import hashlib
 import json
 import signal
+import sys
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict
 from pathlib import Path
+from select import select
 from threading import Event
 
 import numpy as np
@@ -27,6 +29,9 @@ START_TOLERANCE = np.array([2.5] * 5 + [5])
 MAX_FRAME_AGE = 0.15
 MAX_FRAME_SKEW = 0.05
 MAX_INFERENCE = 0.25
+RETURN_SPEED = np.array([12] * 5 + [10])
+RETURN_TRAVEL = np.array([65] * 5 + [15])
+RETURN_TOLERANCE = np.array([1.0] * 5 + [1.5])
 
 
 def joint_list(mask):
@@ -148,6 +153,7 @@ class Arm:
         ).hexdigest()
         if fingerprint != contract["robot"]["calibration_hash"] or set(calibration) != set(JOINTS):
             raise ValueError(f"Training calibration does not match {self.robot.calibration_fpath}.")
+        self.calibration_hash = fingerprint
         for joint in JOINTS:
             motor = calibration[joint]
             if (
@@ -195,6 +201,15 @@ class Arm:
     def read(self):
         return self.decode(self.read_register("Present_Position"))
 
+    def check_pose(self, pose):
+        low, high = self.limits.T
+        if (
+            np.shape(pose) != (len(JOINTS),)
+            or not np.isfinite(pose).all()
+            or np.any((pose < low - 1e-8) | (pose > high + 1e-8))
+        ):
+            raise RuntimeError("Pose must be inside the calibrated range.")
+
     def check_mode(self):
         torque = set(self.read_register("Torque_Enable").values())
         if torque not in ({0}, {1}) or set(self.read_register("Operating_Mode").values()) != {0}:
@@ -215,18 +230,16 @@ class Arm:
         self.sent = command
         return self.decode(command)
 
-    def arm(self, start, stopped):
+    def arm(self, check_origin, stopped, *, speed=SPEED, acceleration=170):
         powered = self.check_mode()
         measured = self.read()
-        low, high = self.limits.T
-        if np.any((measured < low) | (measured > high)):
-            raise RuntimeError("Move inside the calibrated range before enabling motion.")
-        check_start(measured, start)
+        self.check_pose(measured)
+        check_origin(measured)
         if powered:
             check_tracking(self.decode(self.read_register("Goal_Position")), measured)
         for register, values in {
-            "Goal_Speed": np.maximum(1, np.floor(SPEED * self.scale)).astype(int),
-            "Acceleration": np.maximum(1, np.floor(170 * self.scale / 100)).astype(int),
+            "Goal_Speed": np.maximum(1, np.floor(speed * self.scale)).astype(int),
+            "Acceleration": np.maximum(1, np.floor(acceleration * self.scale / 100)).astype(int),
             "Goal_Time": np.zeros(len(JOINTS), dtype=int),
         }.items():
             if stopped.is_set():
@@ -240,9 +253,8 @@ class Arm:
         if self.bus.read("Torque_Limit", "gripper", normalize=False, num_retry=1) != limit:
             raise RuntimeError("Could not verify the gripper torque limit.")
         measured = self.read()
-        if np.any((measured < low) | (measured > high)):
-            raise RuntimeError("Move inside the calibrated range before enabling motion.")
-        check_start(measured, start)
+        self.check_pose(measured)
+        check_origin(measured)
         if stopped.is_set():
             raise RuntimeError("Stopped before enabling motion.")
         self.armed = True
@@ -319,8 +331,8 @@ def check_start(pose, start):
         raise RuntimeError(f"Reposition to the demo start first: {joint_list(outside)}.")
 
 
-def check_tracking(goal, pose):
-    if np.any(np.abs(goal - pose) > LEAD + 0.5):
+def check_tracking(goal, pose, tolerance=LEAD + 0.5):
+    if np.any(np.abs(goal - pose) > tolerance):
         raise RuntimeError("Arm is not tracking its previous goal. Check for an obstruction.")
 
 
@@ -335,8 +347,13 @@ def checked_chunk(actions, limits, measured):
         raise RuntimeError(
             f"Predicted goal too far outside the calibrated range: {joint_list(outside)}."
         )
+    return inset_pose(actions, limits)
+
+
+def inset_pose(pose, limits):
+    low, high = limits.T
     margin = np.minimum((high - low) / 4, [1.2] * 5 + [0])
-    return np.clip(actions, low + margin, high - margin)
+    return np.clip(pose, low + margin, high - margin)
 
 
 def safe_goal(proposal, previous, measured):
@@ -346,7 +363,7 @@ def safe_goal(proposal, previous, measured):
     return previous + np.clip(near - previous, -SPEED * PERIOD, SPEED * PERIOD)
 
 
-def rollout(arm, cameras, policy, previous, worker, stopped, seconds):
+def rollout(arm, cameras, policy, previous, worker, stopped, seconds, finish=None):
     history = deque(maxlen=policy.history)
     pending, actions = None, deque()
     invalidated = False
@@ -355,9 +372,13 @@ def rollout(arm, cameras, policy, previous, worker, stopped, seconds):
     started = tick = last_camera = next_check = clock()
     expires = started + seconds
     sent = 0
+    reason = "Time limit"
     clipped = np.zeros(len(JOINTS), dtype=bool)
     while not stopped.is_set() and clock() < expires:
         if stopped.wait(max(0, min(tick, expires) - clock())) or clock() >= expires:
+            break
+        if finish is not None and finish():
+            reason = "Operator finished trial"
             break
         now = clock()
         if now - tick > MAX_FRAME_AGE:
@@ -404,7 +425,7 @@ def rollout(arm, cameras, policy, previous, worker, stopped, seconds):
             raise RuntimeError("Observation is too old to command the arm.")
         previous = arm.write_goals(goal)
         sent += 1
-    print(f"{'Operator stop' if stopped.is_set() else 'Time limit'}; {sent} actions sent.")
+    print(f"{'Operator stop' if stopped.is_set() else reason}; {sent} actions sent.")
     if clipped.any():
         print(f"Position limits clipped predictions for: {joint_list(clipped)}.")
 
@@ -442,10 +463,140 @@ def stop_on_signal(stopped):
             signal.signal(sig, handler)
 
 
+@contextmanager
+def motion_with_hold(arm):
+    stopped = Event()
+    with stop_on_signal(stopped):
+        try:
+            yield stopped
+        finally:
+            try:
+                if arm.hold():
+                    print("Holding measured position.")
+            except Exception as exc:
+                raise RuntimeError(f"Hold not verified. Use the physical cutoff: {exc}") from exc
+
+
+def save_rest(arm, path):
+    powered = arm.check_mode()
+    print(f"Motor torque: {'on' if powered else 'off'}. This command does not move the arm.")
+    print("Support the arm if torque is off. Don't push it against powered servos.")
+    action = "replace the saved rest pose" if path.exists() else "save the current pose as rest"
+    if input(f"Type SAVE to {action}, or press Enter to cancel: ") != "SAVE":
+        return
+    first = arm.read()
+    time.sleep(0.25)
+    measured = arm.read()
+    arm.check_pose(first)
+    arm.check_pose(measured)
+    if np.any(np.abs(first - measured) > RETURN_TOLERANCE / 2):
+        raise RuntimeError("Keep the supported arm still while saving its rest pose.")
+    target = inset_pose(measured, arm.limits)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "version": 1,
+        "calibration_hash": arm.calibration_hash,
+        "position": dict(zip(JOINTS, target.tolist(), strict=True)),
+    }
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    print(f"Saved rest target to {path}.")
+
+
+def load_rest(arm, path):
+    if not path.is_file():
+        raise RuntimeError(f"No rest pose at {path}. Run `bash try_policy.sh save-rest` first.")
+    saved = json.loads(path.read_text())
+    if (
+        not isinstance(saved, dict)
+        or saved.get("version") != 1
+        or saved.get("calibration_hash") != arm.calibration_hash
+    ):
+        raise RuntimeError("Saved rest pose does not match this arm's calibration.")
+    position = saved.get("position")
+    if (
+        not isinstance(position, dict)
+        or set(position) != set(JOINTS)
+        or any(type(value) not in (int, float) for value in position.values())
+    ):
+        raise ValueError("Saved rest pose must contain a numeric position for all six joints.")
+    target = np.array([position[joint] for joint in JOINTS], dtype=float)
+    arm.check_pose(target)
+    return inset_pose(target, arm.limits)
+
+
+def check_return_travel(origin, target):
+    outside = np.abs(target - origin) > RETURN_TRAVEL
+    if outside.any():
+        raise RuntimeError(f"Too far for a direct return: {joint_list(outside)}.")
+
+
+def move_to_pose(arm, origin, target, stopped):
+    check_return_travel(origin, target)
+    delta = target - origin
+    steps = max(1, int(np.ceil(1.5 * np.max(np.abs(delta) / RETURN_SPEED) / PERIOD)))
+    previous = origin
+    deadline = time.perf_counter() + 15
+    for step in range(1, steps + 21):
+        if stopped.wait(PERIOD):
+            return
+        arm.verify()
+        measured = arm.read()
+        arm.check_pose(measured)
+        check_tracking(previous, measured, tolerance=3 * RETURN_TOLERANCE)
+        if stopped.is_set():
+            return
+        if time.perf_counter() >= deadline:
+            break
+        if step <= steps:
+            ratio = step / steps
+            previous = arm.write_goals(origin + (ratio**2 * (3 - 2 * ratio)) * delta)
+        elif np.all(np.abs(target - measured) <= RETURN_TOLERANCE):
+            return
+    raise RuntimeError("The arm did not settle at the target pose in time.")
+
+
+def run_return(arm, target, label, confirmation):
+    arm.check_mode()
+    origin = arm.read()
+    arm.check_pose(origin)
+    if np.all(np.abs(target - origin) <= RETURN_TOLERANCE):
+        print(f"Already at the {label}. No move sent.")
+        return
+    check_return_travel(origin, target)
+    print(f"{'Joint':<16}{'Measured':>10}{label.title():>14}")
+    for name, measured, goal in zip(JOINTS, origin, target, strict=True):
+        print(f"{name:<16}{measured:10.1f}{goal:14.1f}")
+    if not sys.stdin.isatty():
+        print("No motion. An interactive terminal is required to confirm the return.")
+        return
+    print("Empty the gripper and clear the entire sweep. This move does not avoid obstacles.")
+    print("Stay with the arm and keep the motor-power cutoff in reach.")
+    if (
+        input(f"Type {confirmation} to return to the {label}, or press Enter to cancel: ")
+        != confirmation
+    ):
+        return
+
+    def check_origin(measured):
+        if np.any(np.abs(measured - origin) > RETURN_TOLERANCE):
+            raise RuntimeError("The arm moved since the preview. Preview it again.")
+        check_return_travel(measured, target)
+
+    with motion_with_hold(arm) as stopped:
+        latched = arm.arm(check_origin, stopped, speed=RETURN_SPEED, acceleration=60)
+        print(f"Returning to the {label}. Press Ctrl-C to stop and hold.", flush=True)
+        move_to_pose(arm, latched, target, stopped)
+    print("Return stopped." if stopped.is_set() else f"Reached the {label}. No automatic restart.")
+
+
+def finish_requested():
+    return bool(select([sys.stdin], [], [], 0)[0]) and sys.stdin.readline() == "\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("preview", "trial"))
-    parser.add_argument("policy", choices=("act", "diffusion"))
+    parser.add_argument("mode", choices=("preview", "trial", "reset", "save-rest", "park"))
+    parser.add_argument("policy", choices=("act", "diffusion"), nargs="?")
     parser.add_argument("--port", help="Serial port; auto-detected if exactly one USB port matches")
     parser.add_argument("--workspace", type=int, default=0, help="Workspace camera index")
     parser.add_argument("--wrist", type=int, default=1, help="Wrist camera index")
@@ -455,7 +606,23 @@ def main():
     parser.add_argument("--reference", type=Path, default=Path("data/blue-cube"))
     parser.add_argument("--device")
     parser.add_argument("--seconds", type=float, default=30)
+    parser.add_argument(
+        "--rest-pose", type=Path, help="Rest pose file; defaults to <reference>/rest_pose.json"
+    )
+    return_options = parser.add_mutually_exclusive_group()
+    return_options.add_argument(
+        "--return-to-rest", action="store_true", help="Offer parking after a normal trial"
+    )
+    return_options.add_argument(
+        "--return-to-start", action="store_true", help="Offer the demo start after a normal trial"
+    )
     args = parser.parse_args()
+    if (args.mode in {"preview", "trial"}) != (args.policy is not None):
+        parser.error("Choose act or diffusion for preview/trial only.")
+    if (args.return_to_rest or args.return_to_start) and (
+        args.mode != "trial" or not sys.stdin.isatty()
+    ):
+        parser.error("Return options require a trial in an interactive terminal.")
     if not 0 < args.seconds <= 30 or min(args.workspace, args.wrist) < 0:
         parser.error("Use a duration in (0, 30] and nonnegative camera indices.")
     if args.workspace == args.wrist:
@@ -469,11 +636,27 @@ def main():
             parser.error(f"Specify --port. USB serial candidates: {', '.join(ports) or 'none'}.")
         port = ports[0]
     contract, start = load_reference(args.reference)
+    arm = Arm(port, args.robot_id, args.calibration_dir, contract)
+    rest_path = args.rest_pose or args.reference / "rest_pose.json"
+    if args.mode == "save-rest":
+        with closing(arm):
+            arm.connect()
+            save_rest(arm, rest_path)
+        return
+    return_to = None
+    if args.return_to_rest or args.mode == "park":
+        return_to = (load_rest(arm, rest_path), "rest pose", "PARK")
+    elif args.return_to_start or args.mode == "reset":
+        return_to = (inset_pose(start, arm.limits), "demo start", "RESET")
+    if args.mode in {"park", "reset"}:
+        with closing(arm):
+            arm.connect()
+            run_return(arm, *return_to)
+        return
     checkpoint = args.checkpoint or Path(
         f"outputs/blue-cube-baselines/{args.policy}/checkpoints/020000/pretrained_model"
     )
     policy = Policy(checkpoint, args.policy, args.device)
-    arm = Arm(port, args.robot_id, args.calibration_dir, contract)
     worker = ThreadPoolExecutor(max_workers=1)
     output = Path("outputs/policy-test")
     with ExitStack() as stack:
@@ -514,20 +697,27 @@ def main():
         )
         if input("Type RUN to enable one trial, or press Enter to cancel: ") != "RUN":
             return
-        stopped = Event()
-        with stop_on_signal(stopped):
-            try:
-                previous = arm.arm(start, stopped)
-                print("Trial active. Press Ctrl-C to stop and hold.", flush=True)
-                rollout(arm, cameras, policy, previous, worker, stopped, args.seconds)
-            finally:
-                try:
-                    if arm.hold():
-                        print("Holding measured position. No automatic return or restart.")
-                except Exception as exc:
-                    raise RuntimeError(
-                        f"Hold not verified. Use the physical cutoff: {exc}"
-                    ) from exc
+        with motion_with_hold(arm) as stopped:
+            previous = arm.arm(lambda measured: check_start(measured, start), stopped)
+            print("Trial active. Press Ctrl-C to stop and hold.", flush=True)
+            if return_to is not None:
+                print(
+                    f"Press Enter to finish normally and review the return to the {return_to[1]}.",
+                    flush=True,
+                )
+            rollout(
+                arm,
+                cameras,
+                policy,
+                previous,
+                worker,
+                stopped,
+                args.seconds,
+                finish=finish_requested if return_to is not None else None,
+            )
+        if return_to is not None and not stopped.is_set():
+            arm.verify()
+            run_return(arm, *return_to)
 
 
 if __name__ == "__main__":
