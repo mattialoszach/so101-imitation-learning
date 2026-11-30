@@ -522,6 +522,10 @@ dataset = [
 diffusion = [
     { name = "diffusers" },
 ]
+feetech = [
+    { name = "pyserial" },
+    { name = "rustypot" },
+]
 
 [[package]]
 name = "markupsafe"
@@ -872,6 +876,15 @@ wheels = [
 ]
 
 [[package]]
+name = "pyserial"
+version = "3.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/1e/7d/ae3f0a63f41e4d2f6cb66a5b57197850f919f59e558159a4dd3a818f5082/pyserial-3.5.tar.gz", hash = "sha256:3c77e014170dfffbd816e6ffc205e9842efb10be9f58ec16d3e8675b4925cddb", size = 159125, upload-time = "2020-11-23T03:59:15.045Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/bc/587a445451b253b285629263eb51c2d8e9bcea4fc97826266d186f96f558/pyserial-3.5-py2.py3-none-any.whl", hash = "sha256:c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0", size = 90585, upload-time = "2020-11-23T03:59:13.41Z" },
+]
+
+[[package]]
 name = "python-dateutil"
 version = "4.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -950,6 +963,25 @@ wheels = [
 ]
 
 [[package]]
+name = "rustypot"
+version = "1.16.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/eb/3c/c4cf751f2f0f2e965efbd5ff52f37bc8f1317d8d4b51e4f04a1f356bb14e/rustypot-1.16.0.tar.gz", hash = "sha256:90fd45b3987860b1ef73c5e40adf45f95032cd18a3bea0affb5602af591f3b3f", size = 155912, upload-time = "2026-11-26T14:09:32.31Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ff/9f/9293a513ba5624566956e310c3c8098d6bc52262b2812f090122e4e9ef70/rustypot-1.16.0-cp312-cp312-macosx_10_12_x86_64.whl", hash = "sha256:574be443e0d09e4460e5e442e37ec062487c785b19b751ffbb11d9be79349c37", size = 2298687, upload-time = "2026-11-26T14:09:01.608Z" },
+    { url = "https://files.pythonhosted.org/packages/80/d0/4ca9d40b2246f53ef159ced644966f0f7df71fd18b7ea972e30e649952a6/rustypot-1.16.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:22e585fd4b04ecca4cec67aa2929055053786de3048f5d3d294259d1dca510a9", size = 2155606, upload-time = "2026-11-26T14:08:50.777Z" },
+    { url = "https://files.pythonhosted.org/packages/4f/1c/292c587ebe5084c8bf7419f10320b056f50180d0301f1b821192f98ae3c6/rustypot-1.16.0-cp312-cp312-manylinux1_i686.manylinux_2_5_i686.whl", hash = "sha256:6f75568e1ea6419e1125c98180700d932f88f3a7672de1f35e219b73696e88c1", size = 2460253, upload-time = "2026-11-26T14:08:37.291Z" },
+    { url = "https://files.pythonhosted.org/packages/f3/75/9e948a15eadf6bd1a9072aed3e072dab7f0bec19e1e3913c7520396b4688/rustypot-1.16.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:b6d85ad16b3bf26a5c6b844108eda6cd735e44011465182651f199518f616bf4", size = 2476263, upload-time = "2026-11-26T14:08:23.829Z" },
+    { url = "https://files.pythonhosted.org/packages/97/8d/c25ac816fd50b4324a41bfd1346b66f597e72e397db3ca695668321b3352/rustypot-1.16.0-cp312-cp312-manylinux2014_armv7l.manylinux_2_17_armv7l.whl", hash = "sha256:b8b4adafb6da167e5962af84c065bc5cea641fb16c3441ee083eda196aabb429", size = 2401757, upload-time = "2026-11-26T14:08:30.921Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/41/9a2c6a23b6488c5bd23192f4cadd5f6a314c750ba62c32e3aedc8fad319f/rustypot-1.16.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:792d031daf295b212eefede8b8ce750cda0691689b3321dd375365887209bb77", size = 2351294, upload-time = "2026-11-26T14:08:44.462Z" },
+    { url = "https://files.pythonhosted.org/packages/ed/8e/965f13d9e9ca0501f96b425d153049f2030dbe2efcf9a24b8630c3687b67/rustypot-1.16.0-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:97c1b2e2e479c68b9655b65ab1d41ba6e959c190462157f3afae5926db3da3a8", size = 2650282, upload-time = "2026-11-26T14:09:09.366Z" },
+    { url = "https://files.pythonhosted.org/packages/37/56/d376d8a4d1971b2061a42378d09d580443324041d152de57c36704649b0b/rustypot-1.16.0-cp312-cp312-musllinux_1_2_armv7l.whl", hash = "sha256:63a0ec81aa044db0fe4a6b5a3ba69d582f34d37a8da577fa5d3473dfcb4d27b0", size = 2672476, upload-time = "2026-11-26T14:09:16.083Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/f9/fa19db9230fff02dee3bc8917503c51997be49c0eb352c15920fba5976a1/rustypot-1.16.0-cp312-cp312-musllinux_1_2_i686.whl", hash = "sha256:a50acb0602679d9d1d4b394f1690125ffdab81ac6b71e43503e64b5263e55ec2", size = 2595701, upload-time = "2026-11-26T14:09:22.805Z" },
+    { url = "https://files.pythonhosted.org/packages/5a/c9/4a583bd7f61fe3b0a53c38e267b6892ac46db47b2a8811414e92e68d20fd/rustypot-1.16.0-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:6103952558d3b5f7006cd5a056eed10f9aadd1f6b3c4b48dc3f33261b66d8217", size = 2705103, upload-time = "2026-11-26T14:09:29.264Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/26/6538a1a89af2235bf1cfb89a6ccbd3bf54b5c0279869e25b08b93c00645b/rustypot-1.16.0-cp312-cp312-win_amd64.whl", hash = "sha256:f085533a1d9e20c25e99dd7934e44277eaaf101562a780c5f2d61568f9ba955d", size = 2338366, upload-time = "2026-11-26T14:09:35.478Z" },
+]
+
+[[package]]
 name = "safetensors"
 version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
@@ -990,8 +1022,17 @@ dependencies = [
     { name = "lerobot", extra = ["accelerate-dep", "dataset", "diffusion"] },
 ]
 
+[package.optional-dependencies]
+robot = [
+    { name = "lerobot", extra = ["feetech"] },
+]
+
 [package.metadata]
-requires-dist = [{ name = "lerobot", extras = ["dataset", "accelerate-dep", "diffusion"], specifier = "==0.7.0" }]
+requires-dist = [
+    { name = "lerobot", extras = ["dataset", "accelerate-dep", "diffusion"], specifier = "==0.7.0" },
+    { name = "lerobot", extras = ["feetech"], marker = "extra == 'robot'", specifier = "==0.7.0" },
+]
+provides-extras = ["robot"]
 
 [[package]]
 name = "sympy"

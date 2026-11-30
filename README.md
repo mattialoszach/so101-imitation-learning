@@ -51,30 +51,33 @@ HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 PYTORCH_ENABLE_MPS_FALLBACK=1 uv run --lo
 
 ## Try the saved policies
 
-With a sibling GhostPath checkout that supports policy trials, stop any other GhostPath instance
-before launching. Open GhostPath at `localhost:8765` and look for **Try a trained policy** after
-connecting. These commands load the two saved 20,000-step, 34-demo checkpoints:
+The standalone test runner uses LeRobot directly. It does not require a GhostPath checkout or app.
+Close any other app using the follower's serial port or either camera. From this repo:
 
 ```sh
-bash try_policy.sh sim      # Simulator only for policy motion
-bash try_policy.sh preview  # SO-101 cameras and inference, no policy motor output
-bash try_policy.sh trial    # Opt in to supervised SO-101 policy motion
+bash try_policy.sh preview diffusion
+bash try_policy.sh trial diffusion
 ```
 
-1. Start with `sim` to learn the controls; the synthetic views don't test blue-cube success.
-2. In `preview`, connect the calibrated SO-101 and select the same camera IDs and framing as in
-   training: `workspace` and `wrist`, both enabled for recording at 640 × 480. Leave torque off
-   if it is already off. Select a model and click **No-motion preview**. Open **Predicted first
-   goal** to inspect the six commands and inference time. Retry if the first pass is still warming up.
-3. In `trial`, clear the whole workspace, keep motor-power cutoff within reach and stay at the
-   controls. Set the cube and bowl. With torque on, use **Select demo start**, then separately
-   confirm **Return to start** if needed. The parking/rest pose is not the demonstrated task start.
-4. Click **No-motion preview**, then **Run one trial** and confirm. Use **Stop & hold** when the
-   cube lands in the bowl. Use **Stop motion** or **Esc** if anything looks wrong; use the physical
-   cutoff if needed. A 30-second timeout ends the trial, not a learned completion signal.
-5. The controller holds after a normal stop or timeout. It never auto-returns or starts another
-   trial. Once the arm is safe, reset the cube by hand, confirm the arm's return to the task start,
-   and run a new preview before the next trial.
+Use `act` in place of `diffusion` for the other model. The defaults are the saved 20,000-step
+checkpoints, calibration ID `my_awesome_follower_arm`, workspace camera `0`, and wrist camera `1`.
+If auto-detection is ambiguous, use `--port`; if the views are wrong, use `--workspace` and `--wrist`.
+
+1. **Preview:** In `preview`, the runner only reads the arm and cameras. It prints measured
+   angles, the demo start, and the first predicted goal. Inspect `outputs/policy-test/workspace.jpg`
+   and `outputs/policy-test/wrist.jpg` to verify camera mapping and framing.
+2. **Position:** Start at the printed demo pose, not the rest/parking pose. When moving the
+   arm by hand, support it and make sure torque is off first. Don't push against active servos.
+   Set the cube and bowl before commanding motion.
+3. **Trial:** Clear the workspace, stay with the arm, and keep the physical motor-power cutoff
+   within reach. `trial` repeats the read-only checks and won't move until you type `RUN`.
+   Press **Ctrl-C** as soon as the cube lands in the bowl, or if something goes wrong. The
+   runner also stops after 30 seconds (`--seconds` can shorten it). The policy does not detect success.
+   Small predictions past a nearby calibrated endpoint are clipped and reported. Large overshoots
+   abort the trial; commanded positions never exceed the calibrated range.
+4. **Reset:** A normal stop holds the measured pose with torque on. There is no automatic return
+   or restart. Support the arm before switching off torque to reposition it. Reset the cube once
+   the arm is safe, then launch the next trial yourself.
 
 Use the same 20–30 resets for each policy, mixing familiar placements and new positions and angles
 inside the recorded area. Alternate policy order. Count a success only if the cube ends up in the
