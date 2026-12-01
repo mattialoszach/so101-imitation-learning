@@ -1,0 +1,611 @@
+"""Desktop workflow for supervised SO-101 policy trials."""
+
+import argparse
+import signal
+import tkinter as tk
+from dataclasses import replace
+from pathlib import Path
+from queue import Empty, SimpleQueue
+from threading import Thread
+from tkinter import filedialog, messagebox, ttk
+
+from PIL import Image, ImageTk
+
+from .backends import JOINTS, VIEWS, Checkpoint, Connection, discover_checkpoints
+from .control import Session
+from .timeline import ACCENT, BG, MUTED, PANEL, PAUSE, PLOT, TEXT, Timeline
+
+CUTOFF_REMINDER = (
+    "Returns are joint-space moves, not collision avoidance. Keep the physical cutoff in reach."
+)
+
+
+def theme(root):
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(".", background=BG, foreground=TEXT, font=("TkDefaultFont", 10))
+    style.configure("Panel.TFrame", background=PANEL)
+    style.configure("Panel.TLabel", background=PANEL)
+    style.configure("Heading.TLabel", background=PANEL, font=("TkDefaultFont", 11, "bold"))
+    style.configure("Muted.TLabel", background=PANEL, foreground=MUTED)
+    style.configure("TCheckbutton", background=PANEL)
+    style.map("TCheckbutton", background=[("active", PANEL)], foreground=[("active", TEXT)])
+    style.configure("TButton", padding=(8, 5), background="#273852", bordercolor="#344760")
+    style.map(
+        "TButton",
+        background=[("active", "#355174"), ("disabled", "#212a38")],
+        foreground=[("disabled", "#7e8ca0")],
+    )
+    style.configure("Play.TButton", background="#23644f", font=("TkDefaultFont", 10, "bold"))
+    style.map("Play.TButton", background=[("active", "#2d7f63"), ("disabled", "#212a38")])
+    style.configure("Pause.TButton", background="#764e29", font=("TkDefaultFont", 10, "bold"))
+    style.map("Pause.TButton", background=[("active", "#96663b"), ("disabled", "#212a38")])
+    style.configure("TEntry", fieldbackground=PLOT, insertcolor=TEXT)
+    style.configure(
+        "TCombobox",
+        fieldbackground=PLOT,
+        selectbackground=PLOT,
+        selectforeground=TEXT,
+        insertcolor=TEXT,
+        arrowcolor=TEXT,
+        background="#293a53",
+    )
+    style.map("TCombobox", fieldbackground=[("readonly", PLOT)], foreground=[("readonly", TEXT)])
+    root.option_add("*TCombobox*Listbox.background", PANEL)
+    root.option_add("*TCombobox*Listbox.foreground", TEXT)
+    root.option_add("*TCombobox*Listbox.selectBackground", "#355174")
+
+
+def panel(parent, title):
+    frame = ttk.Frame(parent, style="Panel.TFrame", padding=(10, 8))
+    frame.pack(fill="x", pady=(0, 7))
+    ttk.Label(frame, text=title, style="Heading.TLabel").pack(anchor="w", pady=(0, 5))
+    return frame
+
+
+class Studio:
+    def __init__(self, root, args):
+        self.root, self.args = root, args
+        self.export_results = SimpleQueue()
+        self.last_frames = None
+        self.last_display = None
+        self.loaded_settings = None
+        self.closing = self.exporting = self.connecting = False
+        self.checkpoints = [spec for spec in discover_checkpoints() if args.simulate or spec.path]
+        self.rest_path = args.rest_pose or args.reference / (
+            "studio_sim_rest.json" if args.simulate else "rest_pose.json"
+        )
+        self.frame_images = {}
+        self.camera_labels = {}
+        self.phase = tk.StringVar()
+        self.clock = tk.StringVar()
+        self.notice = tk.StringVar()
+        self.warning = tk.StringVar()
+        self.rest_status = tk.StringVar()
+        self.emergency_status = tk.StringVar()
+        self.loaded_status = tk.StringVar()
+        self.feedback = tk.StringVar()
+        self.local_message = tk.StringVar()
+
+        self.rim = tk.Frame(root, background=PAUSE, padx=4, pady=4)
+        self.rim.pack(fill="both", expand=True)
+        body = ttk.Frame(self.rim, padding=(14, 10))
+        body.pack(fill="both", expand=True)
+        self.build_header(body)
+        layout = ttk.Frame(body)
+        layout.pack(fill="both", expand=True, pady=(8, 0))
+        sidebar = ttk.Frame(layout, width=300)
+        sidebar.pack(side="left", fill="y", padx=(0, 12))
+        sidebar.pack_propagate(False)
+        self.build_connection(sidebar)
+        self.build_policy(sidebar)
+        self.build_poses(sidebar)
+        workspace = ttk.Frame(layout)
+        workspace.pack(side="left", fill="both", expand=True)
+        self.timeline = Timeline(workspace)
+        self.timeline.pack(fill="both", expand=True)
+        self.build_feedback(workspace)
+
+        if args.checkpoint is not None:
+            self.choose_directory(args.checkpoint)
+        elif self.checkpoints:
+            default = (
+                0
+                if args.simulate
+                else next(
+                    (
+                        index
+                        for index, spec in enumerate(self.checkpoints)
+                        if str(spec.path).endswith(
+                            "blue-cube-baselines/act/checkpoints/020000/pretrained_model"
+                        )
+                    ),
+                    0,
+                )
+            )
+            self.checkpoint_picker.current(default)
+            self.settings_changed()
+        self.session = Session()
+        self.refresh()
+        if args.simulate:
+            self.connect()
+            if self.checkpoint_picker.current() >= 0:
+                self.load()
+        root.bind("<Escape>", lambda _: self.command("pause"))
+        root.protocol("WM_DELETE_WINDOW", self.close)
+
+    def build_header(self, parent):
+        header = ttk.Frame(parent)
+        header.pack(fill="x")
+        ttk.Label(header, text="SO-101 / Trial Studio", font=("TkDefaultFont", 23, "bold")).pack(
+            side="left"
+        )
+        ttk.Label(
+            header,
+            text="SIMULATION · NO HARDWARE" if self.args.simulate else "SO-101 FOLLOWER",
+            foreground=MUTED,
+        ).pack(side="left", padx=12, pady=(7, 0))
+        ttk.Label(header, textvariable=self.clock, font=("TkFixedFont", 15)).pack(side="right")
+        self.phase_badge = tk.Label(
+            header,
+            textvariable=self.phase,
+            bg=PAUSE,
+            fg=PLOT,
+            font=("TkDefaultFont", 11, "bold"),
+            padx=12,
+            pady=4,
+        )
+        self.phase_badge.pack(side="right", padx=14)
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", pady=(8, 5))
+        self.play_button = ttk.Button(
+            bar, style="Play.TButton", command=lambda: self.command("play")
+        )
+        self.play_button.pack(side="left", padx=(0, 5))
+        self.pause_button = ttk.Button(
+            bar, text="Pause (Esc)", style="Pause.TButton", command=lambda: self.command("pause")
+        )
+        self.pause_button.pack(side="left", padx=(0, 12))
+        self.finish_button = ttk.Button(
+            bar, text="Finish / Rest", command=lambda: self.command("finish")
+        )
+        self.finish_button.pack(side="left", padx=(0, 5))
+        self.emergency_button = ttk.Button(
+            bar,
+            text="Emergency Return via Waypoint",
+            command=lambda: self.command("emergency_return"),
+        )
+        self.emergency_button.pack(side="left")
+        self.export_button = ttk.Button(bar, text="Export CSV…", command=self.export)
+        self.export_button.pack(side="right")
+        ttk.Label(parent, textvariable=self.notice, font=("TkDefaultFont", 11, "bold")).pack(
+            anchor="w"
+        )
+        ttk.Label(parent, textvariable=self.warning, foreground=PAUSE, wraplength=1060).pack(
+            anchor="w"
+        )
+        ttk.Label(parent, textvariable=self.local_message, foreground=MUTED, wraplength=1060).pack(
+            anchor="w"
+        )
+
+    def build_connection(self, parent):
+        frame = panel(parent, "01   CONNECTION")
+        fields = ttk.Frame(frame, style="Panel.TFrame")
+        fields.pack(fill="x")
+        self.port = tk.StringVar(value=self.args.port)
+        self.workspace = tk.StringVar(value=str(self.args.workspace))
+        self.wrist = tk.StringVar(value=str(self.args.wrist))
+        self.connection_fields = []
+        if not self.args.simulate:
+            ttk.Label(fields, text="Port (blank = auto)", style="Muted.TLabel").grid(
+                row=0, column=0, sticky="w"
+            )
+            port = ttk.Entry(fields, textvariable=self.port, width=16)
+            port.grid(row=0, column=1, columnspan=3, sticky="ew")
+            ttk.Label(fields, text="Workspace camera", style="Muted.TLabel").grid(
+                row=1, column=0, sticky="w"
+            )
+            workspace = ttk.Entry(fields, textvariable=self.workspace, width=4)
+            workspace.grid(row=1, column=1, padx=4, pady=3)
+            ttk.Label(fields, text="Wrist", style="Muted.TLabel").grid(row=1, column=2, padx=3)
+            wrist = ttk.Entry(fields, textvariable=self.wrist, width=4)
+            wrist.grid(row=1, column=3)
+            self.connection_fields = [port, workspace, wrist]
+        actions = ttk.Frame(frame, style="Panel.TFrame")
+        actions.pack(fill="x", pady=(3, 0))
+        self.connect_button = ttk.Button(actions, width=0, command=self.connect)
+        self.connect_button.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.torque_button = ttk.Button(actions, width=0, command=self.toggle_torque)
+        self.torque_button.pack(side="left", fill="x", expand=True)
+
+    def build_policy(self, parent):
+        frame = panel(parent, "02   POLICY")
+        row = ttk.Frame(frame, style="Panel.TFrame")
+        row.pack(fill="x")
+        self.checkpoint_picker = ttk.Combobox(row, state="readonly", width=1)
+        self.checkpoint_picker.pack(side="left", fill="x", expand=True)
+        self.checkpoint_picker.bind("<<ComboboxSelected>>", lambda _: self.settings_changed())
+        self.update_checkpoints()
+        self.browse_button = ttk.Button(row, text="Browse…", width=0, command=self.choose_directory)
+        self.browse_button.pack(side="right", padx=(4, 0))
+
+        fields = ttk.Frame(frame, style="Panel.TFrame")
+        fields.pack(fill="x", pady=(4, 2))
+        fields.columnconfigure(0, weight=1)
+        self.steps = tk.StringVar()
+        self.device = tk.StringVar()
+        self.specific = tk.StringVar()
+        self.specific_label = tk.StringVar()
+        self.setting_fields = []
+        for index, (label, variable) in enumerate(
+            (
+                ("Action steps", self.steps),
+                ("Device", self.device),
+                (None, self.specific),
+            )
+        ):
+            caption = ttk.Label(
+                fields,
+                text=label,
+                textvariable=self.specific_label if label is None else None,
+                style="Muted.TLabel",
+            )
+            caption.grid(row=index, column=0, sticky="w", pady=2)
+            entry = ttk.Entry(fields, textvariable=variable, width=10)
+            entry.grid(row=index, column=1, sticky="e", pady=2)
+            self.setting_fields.append(entry)
+            variable.trace_add("write", lambda *_: self.last_display_invalidated())
+        self.load_button = ttk.Button(frame, text="Load checkpoint", command=self.load)
+        self.load_button.pack(fill="x", pady=3)
+        ttk.Label(
+            frame, textvariable=self.loaded_status, style="Muted.TLabel", wraplength=275
+        ).pack(anchor="w")
+
+    def build_poses(self, parent):
+        frame = panel(parent, "03   RETURN POSES")
+        ttk.Label(frame, textvariable=self.rest_status, style="Panel.TLabel", wraplength=275).pack(
+            anchor="w"
+        )
+        row = ttk.Frame(frame, style="Panel.TFrame")
+        row.pack(fill="x", pady=(3, 8))
+        self.pose_buttons = []
+        for label, command in (
+            ("Capture", "capture_rest"),
+            ("Saved", "saved_rest"),
+            ("Episode mean", "episode_rest"),
+        ):
+            button = ttk.Button(
+                row,
+                text=label,
+                width=0,
+                command=lambda action=command: self.command(action, self.rest_path),
+            )
+            button.pack(side="left", fill="x", expand=True, padx=(0, 3))
+            self.pose_buttons.append(button)
+        ttk.Label(frame, textvariable=self.emergency_status, style="Panel.TLabel").pack(anchor="w")
+        button = ttk.Button(
+            frame,
+            text="Capture emergency waypoint",
+            command=lambda: self.command("capture_emergency"),
+        )
+        button.pack(fill="x", pady=(3, 6))
+        self.pose_buttons.append(button)
+
+    def build_feedback(self, parent):
+        band = ttk.Frame(parent, style="Panel.TFrame", padding=9)
+        band.pack(fill="x", pady=(7, 0))
+        for view in VIEWS:
+            tile = ttk.Frame(band, style="Panel.TFrame")
+            tile.pack(side="left", padx=(0, 8))
+            ttk.Label(tile, text=view.upper(), style="Muted.TLabel").pack(anchor="w")
+            camera = tk.Canvas(tile, width=152, height=114, bg=PLOT, highlightthickness=0)
+            camera.pack(pady=(3, 0))
+            self.camera_labels[view] = camera
+        ttk.Label(band, text="SERVO FEEDBACK", style="Heading.TLabel").pack(
+            anchor="nw", pady=(0, 5)
+        )
+        ttk.Label(band, textvariable=self.feedback, style="Muted.TLabel", justify="left").pack(
+            anchor="nw"
+        )
+
+    def last_display_invalidated(self):
+        self.last_display = None
+
+    def command(self, action, value=None):
+        self.local_message.set("")
+        self.session.request(action, value)
+
+    def connect(self):
+        if self.connecting:
+            return
+        if self.session.status.connected:
+            self.command("disconnect")
+            return
+        try:
+            options = Connection(
+                self.args.simulate,
+                self.args.reference,
+                self.port.get().strip(),
+                int(self.workspace.get()),
+                int(self.wrist.get()),
+                self.args.robot_id,
+                self.args.calibration_dir,
+            )
+        except ValueError:
+            self.local_message.set("Camera indices must be integers.")
+            return
+        self.connecting = True
+        self.connect_button.configure(text="Connecting…", state="disabled")
+        self.command("connect", options)
+
+    def update_checkpoints(self):
+        self.checkpoint_picker.configure(values=[spec.name for spec in self.checkpoints])
+
+    def choose_directory(self, path=None):
+        directory = path or filedialog.askdirectory(
+            parent=self.root, title="Select local pretrained_model folder"
+        )
+        if not directory:
+            return
+        try:
+            spec = Checkpoint.read(directory)
+        except (ValueError, OSError, KeyError) as exc:
+            self.local_message.set(f"Cannot open checkpoint: {exc}")
+            return
+        if spec not in self.checkpoints:
+            self.checkpoints.append(spec)
+            self.update_checkpoints()
+        self.checkpoint_picker.current(self.checkpoints.index(spec))
+        self.settings_changed()
+
+    def settings_changed(self):
+        spec = self.checkpoints[self.checkpoint_picker.current()]
+        self.steps.set(str(spec.steps))
+        self.device.set(spec.device)
+        if spec.kind == "diffusion":
+            self.specific_label.set("Denoising steps")
+            self.specific.set(str(spec.inference_steps))
+        else:
+            self.specific_label.set("ACT ensemble (optional)" if spec.kind == "act" else "—")
+            self.specific.set("" if spec.ensemble is None else str(spec.ensemble))
+
+    def settings(self):
+        index = self.checkpoint_picker.current()
+        if index < 0:
+            raise ValueError("Select a local policy checkpoint first.")
+        spec = self.checkpoints[index]
+        specific = self.specific.get().strip()
+        spec = replace(
+            spec,
+            steps=int(self.steps.get()),
+            device=self.device.get().strip() or spec.device,
+            inference_steps=int(specific) if spec.kind == "diffusion" else None,
+            ensemble=float(specific) if spec.kind == "act" and specific else None,
+        )
+        spec.validate()
+        return spec
+
+    def load(self):
+        try:
+            self.loaded_settings = self.settings()
+        except ValueError as exc:
+            self.local_message.set(f"Check the policy settings: {exc}")
+            return
+        self.load_button.configure(state="disabled")
+        self.play_button.configure(state="disabled")
+        self.command("load", self.loaded_settings)
+
+    def toggle_torque(self):
+        status = self.session.status
+        if not status.torque:
+            self.command("hold")
+        elif self.args.simulate or messagebox.askyesno(
+            "Release motor torque?",
+            "Fully support the arm before releasing torque. It can fall. "
+            "Keep supporting it until you select Hold Here and verify it is holding.",
+            parent=self.root,
+            default="no",
+        ):
+            self.command("release")
+
+    def export(self):
+        trace = self.session.status.trace
+        name = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Export full motor trace",
+            defaultextension=".csv",
+            filetypes=[("CSV", "*.csv")],
+            initialfile=f"{trace.spec.kind}-motor-trace.csv",
+        )
+        if not name:
+            return
+        self.exporting = True
+        self.last_display = None
+        self.local_message.set("Exporting the full trace…")
+
+        def write():
+            try:
+                trace.export(Path(name))
+            except OSError as exc:
+                self.export_results.put(f"Export failed: {exc}")
+            else:
+                self.export_results.put(f"Exported {name}")
+
+        Thread(target=write, name="CSV export").start()
+
+    @staticmethod
+    def enable(widget, condition):
+        widget.state(["!disabled" if condition else "disabled"])
+
+    def update_controls(self, status):
+        paused = status.mode == "paused"
+        running = status.mode == "running"
+        healthy = status.connected and not status.fault
+        self.rim.configure(background=ACCENT if running else PAUSE)
+        self.phase_badge.configure(bg=ACCENT if running else PAUSE)
+        self.phase.set("● RUN" if running else "● PAUSE")
+        self.notice.set(status.notice)
+        self.warning.set(status.warning or (" " if self.args.simulate else CUTOFF_REMINDER))
+        self.rest_status.set(f"Rest: {status.rest or 'not set'}")
+        self.emergency_status.set(
+            "Emergency waypoint: captured"
+            if status.emergency
+            else "Emergency waypoint: teach first"
+        )
+        if self.connecting and (status.connected or status.warning):
+            self.connecting = False
+        if not self.connecting:
+            self.connect_button.configure(text="Disconnect" if status.connected else "Connect")
+        self.enable(self.connect_button, paused and not self.connecting)
+        for entry in self.connection_fields:
+            self.enable(entry, paused and not status.connected and not self.connecting)
+        self.torque_button.configure(text="Release torque" if status.torque else "Hold here")
+        for button in [*self.pose_buttons, self.torque_button]:
+            self.enable(button, healthy and paused)
+        self.enable(self.pause_button, not paused)
+        self.enable(self.finish_button, healthy and bool(status.rest) and (paused or running))
+        self.enable(
+            self.emergency_button, healthy and paused and bool(status.rest) and status.emergency
+        )
+        self.enable(
+            self.export_button, paused and status.trace.spec is not None and not self.exporting
+        )
+        editable = paused and not status.busy
+        self.checkpoint_picker.configure(state="readonly" if editable else "disabled")
+        index = self.checkpoint_picker.current()
+        selected = self.checkpoints[index] if index >= 0 else None
+        self.enable(self.browse_button, editable)
+        self.enable(self.load_button, editable and selected is not None)
+        for entry, enabled in zip(
+            self.setting_fields, (True, selected and selected.path, selected and selected.path)
+        ):
+            self.enable(entry, editable and enabled)
+        try:
+            applied = bool(status.policy) and self.settings() == self.loaded_settings
+        except ValueError:
+            applied = False
+        if status.busy:
+            self.loaded_status.set("Loading on the inference worker…")
+        elif status.policy and not applied:
+            self.loaded_status.set("Settings changed · load to apply")
+        else:
+            self.loaded_status.set(status.policy or "No checkpoint loaded")
+        label = (
+            "Continue Return"
+            if status.return_pending
+            else "Continue"
+            if status.resumable and paused
+            else "Play Policy"
+        )
+        self.play_button.configure(text=label)
+        self.enable(
+            self.play_button,
+            healthy
+            and paused
+            and (status.return_pending or (applied and bool(status.rest) and status.emergency)),
+        )
+
+    def update_feedback(self, status):
+        index = self.timeline.index
+        if status.measured:
+            joint = JOINTS[index]
+            unit = "%" if joint == "gripper" else "°"
+            feedback = f"{joint}: {status.measured[index]:.2f}{unit}\n"
+        else:
+            feedback = "No encoder data\n"
+        if status.gains:
+            feedback += "Firmware P / I / D: " + " / ".join(
+                str(term[joint]) for term in status.gains
+            )
+        elif status.connected and self.args.simulate:
+            feedback += "Simulated position response"
+        feedback += "\n" + (
+            "Torque on" if status.torque else "Torque off" if status.connected else "Not connected"
+        )
+        self.feedback.set(feedback)
+        if status.frames is not self.last_frames:
+            self.last_frames = status.frames
+            for view, canvas in self.camera_labels.items():
+                canvas.delete("all")
+                if self.args.simulate or view not in status.frames:
+                    message = "Simulated input" if self.args.simulate else "No preview"
+                    canvas.create_text(76, 57, text=message, fill=MUTED)
+                else:
+                    self.frame_images[view] = ImageTk.PhotoImage(
+                        Image.fromarray(status.frames[view]).resize(
+                            (152, 114), Image.Resampling.BILINEAR
+                        )
+                    )
+                    canvas.create_image(76, 57, image=self.frame_images[view])
+
+    def refresh(self):
+        if self.closing:
+            return
+        try:
+            message = self.export_results.get_nowait()
+        except Empty:
+            pass
+        else:
+            self.exporting = False
+            self.local_message.set(message)
+            self.last_display = None
+        status = self.session.status
+        key = (
+            status.mode,
+            status.notice,
+            status.warning,
+            status.connected,
+            status.fault,
+            status.busy,
+            status.rest,
+            status.emergency,
+            status.torque,
+            status.policy,
+            status.resumable,
+            status.return_pending,
+            status.trace,
+        )
+        if key != self.last_display:
+            self.last_display = key
+            self.update_controls(status)
+        self.clock.set(f"{status.elapsed:07.2f} s")
+        self.timeline.refresh(status)
+        self.update_feedback(status)
+        self.root.after(100, self.refresh)
+
+    def close(self):
+        if not self.closing:
+            self.closing = True
+            self.session.request("close")
+            self.notice.set("Closing · holding if motion was active…")
+        if self.session.thread.is_alive():
+            self.root.after(50, self.close)
+        else:
+            self.root.destroy()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--simulate", action="store_true", help="Do not connect to hardware")
+    parser.add_argument("--port", default="", help="Serial port; blank for auto-detection")
+    parser.add_argument("--workspace", type=int, default=0, help="Workspace camera index")
+    parser.add_argument("--wrist", type=int, default=1, help="Wrist camera index")
+    parser.add_argument("--robot-id", default="my_awesome_follower_arm")
+    parser.add_argument("--calibration-dir", type=Path)
+    parser.add_argument("--reference", type=Path, default=Path("data/blue-cube"))
+    parser.add_argument("--rest-pose", type=Path)
+    parser.add_argument("--checkpoint", type=Path)
+    args = parser.parse_args()
+    root = tk.Tk()
+    root.title("SO-101 Trial Studio")
+    root.geometry("1180x780")
+    root.minsize(1070, 725)
+    theme(root)
+    studio = Studio(root, args)
+    signal.signal(signal.SIGINT, lambda *_: root.after(0, studio.close))
+    signal.signal(signal.SIGTERM, lambda *_: root.after(0, studio.close))
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

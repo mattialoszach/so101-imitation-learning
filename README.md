@@ -49,7 +49,56 @@ HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 PYTORCH_ENABLE_MPS_FALLBACK=1 uv run --lo
   python evaluate_policy.py outputs/blue-cube-baselines/act/checkpoints/last/pretrained_model
 ```
 
-## Try the saved policies
+## Try the saved policies in Trial Studio
+
+```sh
+bash try_policy.sh --simulate   # Built-in demo, no robot or cameras required
+bash try_policy.sh              # Real SO-101 and two cameras
+```
+
+The GUI uses Tk. If `python -m tkinter` fails in the Python 3.12 environment, install a
+Python 3.12 build with Tk support. Close GhostPath and any app holding the serial port or cameras
+before connecting. Select the serial port if auto-detection is ambiguous. Use `--robot-id` and
+`--calibration-dir` if needed; the saved LeRobot calibration must match the training data and arm.
+
+1. **Connect and set the return poses.** For a custom rest pose, support the arm, choose **Release
+   torque**, guide it by hand, then choose **Capture**. This saves it to
+   `data/blue-cube/rest_pose.json` (override with `--rest-pose`). Use **Saved** to reload it or
+   **Episode mean** for the mean of the first measured positions across the training episodes.
+   Manually teach and **Capture emergency waypoint** for each connection, then select **Hold here**
+   and verify the arm is supporting itself. Keep supporting the arm whenever torque is off. In
+   simulation, a rest pose is preselected; just capture the simulated emergency waypoint.
+2. **Select and load the policy.** Choose a local ACT or Diffusion checkpoint, or browse to a
+   `pretrained_model` folder. Change **Action steps** (`n_action_steps`) and device before clicking
+   **Load checkpoint**. Diffusion also exposes denoising steps (`num_inference_steps`); ACT can use
+   temporal ensembling with one action step. Check both camera previews, clear the workspace, and
+   place the arm at the demonstrated task start before pressing **Play Policy**.
+3. **Run, pause or return.** **Play Policy** starts a green RUN phase. **Pause** or **Esc** stops
+   new policy commands and asks the servos to hold their measured position. **Continue** resumes
+   the same clock and trace, but replans from current observations instead of replaying queued
+   actions. **Finish / Rest** ends the run and starts a direct return. After pausing, **Emergency
+   Return via Waypoint** goes to the taught pose first, then to rest. Returns are orange PAUSE,
+   do not add trace samples, and can be resumed with **Continue Return** after a pause. Neither
+   return checks for collisions; both sweeps must be clear. This is not a hardware E-stop.
+4. **Inspect the trace.** Select a joint and toggle any of the five curves (all on by default).
+   Dots mark new policy actions; the waypoint is Ruckig's output, the sent goal is the quantized
+   command, and the encoder and tracking error show the firmware position controller's response.
+   They do not expose the firmware's internal PID effort. Click the plot or drag the slider to scrub,
+   use the time-window selector to zoom, or choose **Follow live**. **Export CSV** saves all samples
+   and all six joints regardless of visible curves. The trace stays available after a return until
+   the next new run.
+
+LeRobot handles checkpoint processors, inference, cameras and the Feetech motor bus. Ruckig
+shapes waypoints using velocity, acceleration and jerk settings at a target rate of 60 Hz; policy
+actions target the training rate of 20 Hz. There is no policy time cutoff or software joint-position
+clipping. Out-of-calibration policy targets are warnings; firmware protections are left untouched.
+Communication failures and invalid or unencodable commands cannot be executed. The policy does
+not detect success. Supervise live runs and keep physical motor power cutoff within reach.
+
+<details>
+<summary>Legacy terminal runner (existing commands)</summary>
+
+## Try the saved policies from the terminal
 
 The standalone test runner uses LeRobot directly. It does not require a GhostPath checkout or app.
 Close any other app using the follower's serial port or either camera. From this repo:
@@ -110,3 +159,5 @@ Use the same 20–30 resets for each policy, mixing familiar placements and new 
 inside the recorded area. Alternate policy order. Count a success only if the cube ends up in the
 bowl without intervention. Record the first failure stage (start, approach, grasp, carry, release)
 so the next demos target the places or orientations that actually need more coverage.
+
+</details>

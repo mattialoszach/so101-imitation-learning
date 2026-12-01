@@ -6,6 +6,7 @@ dependencies = ["lerobot[dataset,accelerate-dep,diffusion]==0.7.0"]
 
 [project.optional-dependencies]
 robot = ["lerobot[feetech]==0.7.0"]
+studio = ["lerobot[feetech]==0.7.0", "ruckig==0.19.4"]
 
 [tool.uv]
 package = false
