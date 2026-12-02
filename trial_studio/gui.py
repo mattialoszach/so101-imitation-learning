@@ -3,6 +3,7 @@
 import argparse
 import signal
 import tkinter as tk
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -11,13 +12,21 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
-from .backends import JOINTS, VIEWS, Checkpoint, Connection, discover_checkpoints
+from .backends import (
+    JOINTS,
+    VIEWS,
+    Checkpoint,
+    Connection,
+    checkpoints_for_model,
+    discover_checkpoints,
+)
 from .control import Session
 from .timeline import ACCENT, BG, MUTED, PANEL, PAUSE, PLOT, TEXT, Timeline
 
 CUTOFF_REMINDER = (
     "Returns are joint-space moves, not collision avoidance. Keep the physical cutoff in reach."
 )
+MODELS = {"diffusion": "Diffusion", "act": "ACT", "demo": "Demo"}
 
 
 def theme(root):
@@ -69,9 +78,10 @@ class Studio:
         self.export_results = SimpleQueue()
         self.last_frames = None
         self.last_display = None
-        self.loaded_settings = None
         self.closing = self.exporting = self.connecting = False
         self.checkpoints = [spec for spec in discover_checkpoints() if args.simulate or spec.path]
+        self.model_kinds = tuple(kind for kind in MODELS if args.simulate or kind != "demo")
+        self.model_checkpoints = []
         self.rest_path = args.rest_pose or args.reference / (
             "studio_sim_rest.json" if args.simulate else "rest_pose.json"
         )
@@ -106,25 +116,9 @@ class Studio:
         self.timeline.pack(fill="both", expand=True)
         self.build_feedback(workspace)
 
+        self.select_model("demo" if args.simulate else "diffusion")
         if args.checkpoint is not None:
             self.choose_directory(args.checkpoint)
-        elif self.checkpoints:
-            default = (
-                0
-                if args.simulate
-                else next(
-                    (
-                        index
-                        for index, spec in enumerate(self.checkpoints)
-                        if str(spec.path).endswith(
-                            "blue-cube-baselines/act/checkpoints/020000/pretrained_model"
-                        )
-                    ),
-                    0,
-                )
-            )
-            self.checkpoint_picker.current(default)
-            self.settings_changed()
         self.session = Session()
         self.refresh()
         if args.simulate:
@@ -219,13 +213,24 @@ class Studio:
         self.torque_button.pack(side="left", fill="x", expand=True)
 
     def build_policy(self, parent):
-        frame = panel(parent, "02   POLICY")
+        frame = ttk.Frame(parent, style="Panel.TFrame", padding=(10, 8))
+        frame.pack(fill="x", pady=(0, 7))
+        header = ttk.Frame(frame, style="Panel.TFrame")
+        header.pack(fill="x", pady=(0, 5))
+        ttk.Label(header, text="02   POLICY", style="Heading.TLabel").pack(side="left")
+        self.model_picker = ttk.Combobox(
+            header,
+            state="readonly",
+            width=11,
+            values=[MODELS[kind] for kind in self.model_kinds],
+        )
+        self.model_picker.pack(side="right")
+        self.model_picker.bind("<<ComboboxSelected>>", lambda _: self.select_model(self.model_kind))
         row = ttk.Frame(frame, style="Panel.TFrame")
         row.pack(fill="x")
         self.checkpoint_picker = ttk.Combobox(row, state="readonly", width=1)
         self.checkpoint_picker.pack(side="left", fill="x", expand=True)
         self.checkpoint_picker.bind("<<ComboboxSelected>>", lambda _: self.settings_changed())
-        self.update_checkpoints()
         self.browse_button = ttk.Button(row, text="Browse…", width=0, command=self.choose_directory)
         self.browse_button.pack(side="right", padx=(4, 0))
 
@@ -239,7 +244,7 @@ class Studio:
         self.setting_fields = []
         for index, (label, variable) in enumerate(
             (
-                ("Action steps", self.steps),
+                ("Actions per chunk", self.steps),
                 ("Device", self.device),
                 (None, self.specific),
             )
@@ -251,6 +256,8 @@ class Studio:
                 style="Muted.TLabel",
             )
             caption.grid(row=index, column=0, sticky="w", pady=2)
+            if label is None:
+                self.specific_caption = caption
             entry = ttk.Entry(fields, textvariable=variable, width=10)
             entry.grid(row=index, column=1, sticky="e", pady=2)
             self.setting_fields.append(entry)
@@ -338,8 +345,34 @@ class Studio:
         self.connect_button.configure(text="Connecting…", state="disabled")
         self.command("connect", options)
 
-    def update_checkpoints(self):
-        self.checkpoint_picker.configure(values=[spec.name for spec in self.checkpoints])
+    @property
+    def model_kind(self):
+        return self.model_kinds[self.model_picker.current()]
+
+    @property
+    def selected_checkpoint(self):
+        index = self.checkpoint_picker.current()
+        return self.model_checkpoints[index] if index >= 0 else None
+
+    def select_model(self, kind, selected=None):
+        self.model_picker.current(self.model_kinds.index(kind))
+        self.model_checkpoints = checkpoints_for_model(self.checkpoints, kind)
+        counts = Counter(spec.checkpoint_label for spec in self.model_checkpoints)
+        self.checkpoint_picker.configure(
+            values=[
+                spec.checkpoint_label
+                if counts[spec.checkpoint_label] == 1
+                else f"{spec.checkpoint_label} · {spec.path}"
+                for spec in self.model_checkpoints
+            ]
+        )
+        if self.model_checkpoints:
+            self.checkpoint_picker.current(
+                self.model_checkpoints.index(selected) if selected else 0
+            )
+        else:
+            self.checkpoint_picker.set("")
+        self.settings_changed()
 
     def choose_directory(self, path=None):
         directory = path or filedialog.askdirectory(
@@ -352,28 +385,34 @@ class Studio:
         except (ValueError, OSError, KeyError) as exc:
             self.local_message.set(f"Cannot open checkpoint: {exc}")
             return
-        if spec not in self.checkpoints:
-            self.checkpoints.append(spec)
-            self.update_checkpoints()
-        self.checkpoint_picker.current(self.checkpoints.index(spec))
-        self.settings_changed()
+        self.checkpoints = [entry for entry in self.checkpoints if entry.path != spec.path]
+        self.checkpoints.append(spec)
+        self.local_message.set("")
+        self.select_model(spec.kind, spec)
 
     def settings_changed(self):
-        spec = self.checkpoints[self.checkpoint_picker.current()]
-        self.steps.set(str(spec.steps))
-        self.device.set(spec.device)
-        if spec.kind == "diffusion":
+        spec = self.selected_checkpoint
+        self.steps.set(str(spec.steps) if spec else "")
+        self.device.set(spec.device if spec else "")
+        if spec is not None and spec.kind == "diffusion":
             self.specific_label.set("Denoising steps")
             self.specific.set(str(spec.inference_steps))
-        else:
-            self.specific_label.set("ACT ensemble (optional)" if spec.kind == "act" else "—")
+        elif spec and spec.kind == "act":
+            self.specific_label.set("ACT ensemble (optional)")
             self.specific.set("" if spec.ensemble is None else str(spec.ensemble))
+        else:
+            self.specific.set("")
+        if spec and spec.path:
+            self.specific_caption.grid()
+            self.setting_fields[2].grid()
+        else:
+            self.specific_caption.grid_remove()
+            self.setting_fields[2].grid_remove()
 
     def settings(self):
-        index = self.checkpoint_picker.current()
-        if index < 0:
+        spec = self.selected_checkpoint
+        if spec is None:
             raise ValueError("Select a local policy checkpoint first.")
-        spec = self.checkpoints[index]
         specific = self.specific.get().strip()
         spec = replace(
             spec,
@@ -387,13 +426,13 @@ class Studio:
 
     def load(self):
         try:
-            self.loaded_settings = self.settings()
+            spec = self.settings()
         except ValueError as exc:
             self.local_message.set(f"Check the policy settings: {exc}")
             return
         self.load_button.configure(state="disabled")
         self.play_button.configure(state="disabled")
-        self.command("load", self.loaded_settings)
+        self.command("load", spec)
 
     def toggle_torque(self):
         status = self.session.status
@@ -471,21 +510,29 @@ class Studio:
             self.export_button, paused and status.trace.spec is not None and not self.exporting
         )
         editable = paused and not status.busy
-        self.checkpoint_picker.configure(state="readonly" if editable else "disabled")
-        index = self.checkpoint_picker.current()
-        selected = self.checkpoints[index] if index >= 0 else None
+        self.model_picker.configure(state="readonly" if editable else "disabled")
+        self.checkpoint_picker.configure(
+            state="readonly" if editable and self.model_checkpoints else "disabled"
+        )
+        selected = self.selected_checkpoint
         self.enable(self.browse_button, editable)
         self.enable(self.load_button, editable and selected is not None)
         for entry, enabled in zip(
-            self.setting_fields, (True, selected and selected.path, selected and selected.path)
+            self.setting_fields, (selected, selected and selected.path, selected and selected.path)
         ):
             self.enable(entry, editable and enabled)
         try:
-            applied = bool(status.policy) and self.settings() == self.loaded_settings
+            applied = (
+                status.policy_settings is not None and self.settings() == status.policy_settings
+            )
         except ValueError:
             applied = False
         if status.busy:
             self.loaded_status.set("Loading on the inference worker…")
+        elif selected is None:
+            self.loaded_status.set(
+                f"No {MODELS[self.model_kind]} checkpoint found · Browse to select"
+            )
         elif status.policy and not applied:
             self.loaded_status.set("Settings changed · load to apply")
         else:
@@ -561,6 +608,7 @@ class Studio:
             status.emergency,
             status.torque,
             status.policy,
+            status.policy_settings,
             status.resumable,
             status.return_pending,
             status.trace,

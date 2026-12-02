@@ -106,6 +106,8 @@ def export_episode(source, target, index):
 
 
 def prepare(sources: list[Path], holdouts: list[set[int]], output: Path) -> None:
+    if len(sources) != len(holdouts) or not any(holdouts):
+        raise ValueError("Specify one holdout group per export and at least one validation episode")
     sources = [path.resolve(strict=True) for path in sources]
     output = output.resolve()
     if (
@@ -113,7 +115,7 @@ def prepare(sources: list[Path], holdouts: list[set[int]], output: Path) -> None
         or len(set(sources)) != len(sources)
         or any(output.is_relative_to(path) for path in sources)
     ):
-        raise ValueError("Use distinct sources and a new output path outside both exports")
+        raise ValueError("Use distinct sources and a new output path outside the exports")
 
     sidecars = [json.loads((path / "ghostpath.json").read_text()) for path in sources]
     metadata = [LeRobotDatasetMetadata(f"local/{path.name}", root=path) for path in sources]
@@ -132,7 +134,7 @@ def prepare(sources: list[Path], holdouts: list[set[int]], output: Path) -> None
             raise ValueError(f"{source.root}: mismatched camera, calibration or action schema")
         indices = set(range(source.total_episodes))
         by_index = {episode["episode"]: episode for episode in sidecar["episodes"]}
-        if set(by_index) != indices or not (holdout and holdout < indices):
+        if set(by_index) != indices or not holdout < indices:
             raise ValueError(f"{source.root}: invalid sidecar or holdout episode indices")
         for index, episode in sorted(by_index.items()):
             path_id = episode["path_id"]
@@ -194,13 +196,22 @@ def prepare(sources: list[Path], holdouts: list[set[int]], output: Path) -> None
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("sources", nargs=2, type=Path, metavar="GHOSTPATH_EXPORT")
-    parser.add_argument("--holdouts", nargs=2, required=True, metavar="EP,EP,EP")
+    parser.add_argument("sources", nargs="+", type=Path, metavar="GHOSTPATH_EXPORT")
+    parser.add_argument(
+        "--holdouts",
+        nargs="+",
+        required=True,
+        metavar="EP,EP,...|none",
+        help="One selection per export, in the same order. Use 'none' for a training-only export.",
+    )
     parser.add_argument("--output", default=Path("data/blue-cube"), type=Path)
     args = parser.parse_args()
     try:
         av.logging.set_libav_level(av.logging.ERROR)
-        holdouts = [{int(index) for index in selection.split(",")} for selection in args.holdouts]
+        holdouts = [
+            set() if selection == "none" else {int(index) for index in selection.split(",")}
+            for selection in args.holdouts
+        ]
         prepare(args.sources, holdouts, args.output)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")

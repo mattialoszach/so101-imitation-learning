@@ -14,15 +14,82 @@ from threading import Lock, Thread
 import numpy as np
 from ruckig import InputParameter, OutputParameter, Result, Ruckig
 
-from .backends import JOINTS, LeRobotArm, SimArm, episode_mean, load_policy, read_rest, save_rest
+from .backends import (
+    JOINTS,
+    Checkpoint,
+    LeRobotArm,
+    SimArm,
+    episode_mean,
+    load_policy,
+    read_rest,
+    save_rest,
+)
 
 CONTROL_PERIOD = 1 / 60
 POLICY_PERIOD = 1 / 20
+HANDOFF_BLEND_STEPS = 4
+# Safety slew limit on streamed policy goals (deg/s, gripper %/s). The servo firmware applies the
+# recorded speed and acceleration profile; this only stops a wild prediction from jumping the goal.
+RUN_SPEED_LIMIT = 90.0
 RETURN_TOLERANCE = np.array([2.0] * 5 + [3.0])
-RUN_PROFILE = (90.0, 360.0, 2400.0)
 RETURN_PROFILE = (25.0, 90.0, 500.0)
 CURVES = ("desired", "waypoint", "sent", "measured", "error")
 LOGGER = logging.getLogger(__name__)
+
+
+def smoothstep(fraction):
+    fraction = min(max(fraction, 0.0), 1.0)
+    return fraction * fraction * (3 - 2 * fraction)
+
+
+class Plan:
+    """One predicted chunk on its own clock: action k is the goal for observed_at + k periods.
+
+    Demonstrations recorded each action as the goal streamed at the same tick as the measured
+    state, so the chunk is sampled at the exact current time instead of being replayed as 20 Hz
+    steps. A new plan cross-fades the arm joints from the plan it replaces; the gripper switches
+    immediately.
+    """
+
+    def __init__(self, actions, observed_at, started=None, previous=None, blend=0.0):
+        self.actions = np.asarray(actions, dtype=float)
+        self.observed_at = observed_at
+        self.started = observed_at if started is None else started
+        self.previous = previous
+        self.blend = blend
+
+    def position(self, now):
+        return (now - self.observed_at) / POLICY_PERIOD
+
+    def sample(self, now):
+        last = len(self.actions) - 1
+        position = min(max(self.position(now), 0.0), last)
+        index = min(int(position), max(last - 1, 0))
+        if not last:
+            return self.actions[0].copy()
+        return self.actions[index] + (position - index) * (
+            self.actions[index + 1] - self.actions[index]
+        )
+
+    def evaluate(self, now):
+        """Return the blended target, this plan's own target, the replaced target and weight."""
+        own = self.sample(now)
+        if self.previous is not None:
+            weight = smoothstep((now - self.started) / self.blend) if self.blend > 0 else 1.0
+            if weight < 1:
+                old = self.previous.evaluate(now)[0]
+                target = own.copy()
+                target[:-1] = old[:-1] + weight * (own[:-1] - old[:-1])
+                return target, own, old, weight
+            self.previous = None
+        return own, own, None, 1.0
+
+
+@dataclass(frozen=True)
+class ChunkReady:
+    chunk_id: int
+    seconds: float
+    inference_time: float
 
 
 @dataclass(frozen=True)
@@ -34,6 +101,17 @@ class Sample:
     waypoint: tuple
     sent: tuple
     measured: tuple
+    chunk_offset: int | None = None
+    observation_age: float | None = None
+    chunk_blend_steps: int | None = None
+    raw_desired: tuple | None = None
+    chunk_id: int | None = None
+    chunk_step: int | None = None
+    chunk_ready: ChunkReady | None = None
+    chunk_takeover_time: float | None = None
+    chunk_new_weight: float | None = None
+    overlap_desired: tuple | None = None
+    waiting_for_chunk: bool = False
 
     @property
     def error(self):
@@ -72,10 +150,27 @@ class Trace:
                     "num_inference_steps",
                     "temporal_ensemble_coeff",
                     *(f"{joint}.{curve}" for joint in JOINTS for curve in CURVES),
+                    "align_chunk_timing",
+                    "new_policy_chunk",
+                    "chunk_start_offset_steps",
+                    "chunk_observation_age_ms",
+                    "blend_chunk_handoffs",
+                    "chunk_blend_steps",
+                    *(f"{joint}.raw_desired" for joint in JOINTS),
+                    "active_chunk_id",
+                    "chunk_action_step",
+                    "ready_chunk_id",
+                    "chunk_ready_seconds",
+                    "chunk_inference_ms",
+                    "chunk_takeover_seconds",
+                    "chunk_new_weight",
+                    "waiting_for_chunk",
+                    *(f"{joint}.overlap_desired" for joint in JOINTS),
                 ]
             )
             for row in self.snapshot():
                 values = [getattr(row, curve) for curve in CURVES]
+                ready = row.chunk_ready
                 writer.writerow(
                     [
                         f"{row.seconds:.6f}",
@@ -92,17 +187,48 @@ class Trace:
                             for index in range(len(JOINTS))
                             for valueset in values
                         ),
+                        1,
+                        int(row.chunk_offset is not None),
+                        None if row.chunk_offset is None else f"{row.chunk_offset:.3f}",
+                        None
+                        if row.observation_age is None
+                        else f"{row.observation_age * 1000:.3f}",
+                        1,
+                        row.chunk_blend_steps,
+                        *(
+                            row.raw_desired
+                            if row.raw_desired is not None
+                            else (None,) * len(JOINTS)
+                        ),
+                        row.chunk_id,
+                        row.chunk_step,
+                        ready.chunk_id if ready else None,
+                        f"{ready.seconds:.6f}" if ready else None,
+                        f"{ready.inference_time * 1000:.3f}" if ready else None,
+                        None
+                        if row.chunk_takeover_time is None
+                        else f"{row.chunk_takeover_time:.6f}",
+                        row.chunk_new_weight,
+                        int(row.waiting_for_chunk),
+                        *(
+                            row.overlap_desired
+                            if row.overlap_desired is not None
+                            else (None,) * len(JOINTS)
+                        ),
                     ]
                 )
 
 
 class Motion:
-    def __init__(self, pose, profile):
+    def __init__(self, pose, profile, velocity=None):
         self.generator = Ruckig(len(JOINTS), CONTROL_PERIOD)
         self.input = InputParameter(len(JOINTS))
         self.output = OutputParameter(len(JOINTS))
         self.input.current_position = list(pose)
         self.input.target_position = list(pose)
+        if velocity is not None:
+            # Ruckig brakes first if this is above the profile's limit.
+            self.input.current_velocity = list(velocity)
         self.profile(profile)
 
     def profile(self, settings):
@@ -132,6 +258,7 @@ class Status:
     rest: str = ""
     emergency: bool = False
     policy: str = ""
+    policy_settings: Checkpoint | None = None
     resumable: bool = False
     return_pending: bool = False
     elapsed: float = 0.0
@@ -174,6 +301,7 @@ class Controller:
             rest=self.rest_source,
             emergency=self.emergency is not None,
             policy=self.policy_label,
+            policy_settings=self.policy.spec if self.policy else None,
             resumable=self.resumable,
             return_pending=self.mode == "paused" and bool(self.route),
             elapsed=self.clock(now),
@@ -188,7 +316,12 @@ class Controller:
         if self.policy is None:
             return ""
         spec = self.policy.spec
-        return f"{spec.name} · {spec.steps} steps · {self.policy.device}"
+        details = [f"{spec.steps} actions", self.policy.device]
+        if spec.inference_steps is not None:
+            details.append(f"{spec.inference_steps} denoising steps")
+        if spec.ensemble is not None:
+            details.append(f"ensemble {spec.ensemble:g}")
+        return "Loaded · " + " · ".join(details)
 
     def clock(self, now):
         return (
@@ -340,25 +473,29 @@ class Controller:
             )
         if not self.connection.simulate and self.policy.spec.kind == "demo":
             raise CommandError("The built-in demo only runs in simulation.")
+        self.observed_at = time.monotonic()
         try:
             frames, self.camera_warning = self.arm.frames()
         except (OSError, RuntimeError, ValueError) as exc:
             raise CommandError(f"Cannot start policy without camera input: {exc}") from exc
         self.frames = frames
         self.waypoint = self.sent = self.arm.arm()
-        self.motion = Motion(self.waypoint, RUN_PROFILE)
+        self.velocity = np.zeros(len(JOINTS))
+        self.motion = None
         if not self.resumable:
             self.trace = Trace(self.policy.spec, self.connection.simulate)
             self.elapsed = self.segment = 0
+            self.prediction_id = 0
         self.segment += 1
         self.resumable = True
-        self.desired = None
-        self.actions = deque()
+        self.plan = None
+        self.chunk_id = self.chunk_step = self.knot = None
+        self.chunk_start = 0
+        self.fresh_observation = False
         self.history = deque(maxlen=self.policy.history)
         self.history.extend([(self.waypoint, self.frames)] * self.policy.history)
         self.reset_policy = True
-        self.latency = 0.0
-        self.active_since = self.action_due = time.monotonic()
+        self.active_since = self.last_tick = time.monotonic()
         self.mode = "running"
         self.notice = "Waiting for the first policy action…"
 
@@ -379,7 +516,7 @@ class Controller:
 
     def start_return(self):
         if self.mode == "running":
-            self.motion.profile(RETURN_PROFILE)
+            self.motion = Motion(self.waypoint, RETURN_PROFILE, self.velocity)
         else:
             self.motion = Motion(self.arm.arm(), RETURN_PROFILE)
         self.mode = "returning"
@@ -396,7 +533,7 @@ class Controller:
                 self.warning = f"Checkpoint could not be loaded: {exc}"
             else:
                 if self.mode == "paused":
-                    self.notice = f"Loaded · {self.policy_label}"
+                    self.notice = f"Loaded · {self.policy.spec.name}"
         if self.arm is None or self.fault:
             return
         try:
@@ -413,6 +550,8 @@ class Controller:
                 else:
                     if self.mode == "running":
                         self.history.append((self.measured, self.frames))
+                        self.observed_at = now
+                        self.fresh_observation = True
             if self.mode == "running":
                 self.run_tick(now)
             elif self.mode == "returning":
@@ -422,61 +561,122 @@ class Controller:
             self.fail(time.monotonic(), exc)
 
     def run_tick(self, now):
-        changed = False
-        if not self.actions and self.prediction is not None and self.prediction.done():
+        spec = self.policy.spec
+        ready = takeover_time = chunk_offset = observation_age = blend_steps = None
+        if self.prediction is not None and self.prediction.done():
             future, self.prediction = self.prediction, None
             try:
-                chunk, latency = future.result()
+                chunk, latency, observed_at, finished_at = future.result()
             except Exception as exc:
                 LOGGER.exception("Policy prediction failed")
                 self.pause(now, "Inference failed. Policy paused; return remains available.")
                 self.warning = str(exc)
                 return
-            self.latency = latency if not self.latency else 0.75 * self.latency + 0.25 * latency
-            self.actions.extend(chunk)
-        if now >= self.action_due and self.actions:
-            self.desired = self.actions.popleft()
-            self.action_due = max(self.action_due + POLICY_PERIOD, now + CONTROL_PERIOD * 2)
-            changed = True
-            outside = np.any(
-                (self.desired < self.arm.limits[:, 0]) | (self.desired > self.arm.limits[:, 1])
-            )
-            self.warning = (
-                "Policy target outside calibrated travel (not clipped)." if outside else ""
-            )
-            self.notice = "Policy running."
-        lead = min(self.policy.spec.steps - 1, max(1, math.ceil(self.latency / POLICY_PERIOD)))
-        if self.prediction is None and len(self.actions) <= lead:
-            start = self.clock(now) + len(self.actions) * POLICY_PERIOD
+            ready = ChunkReady(self.prediction_id, self.clock(finished_at), latency)
+            if self.plan is None:
+                # The arm held still during the first inference, so start at the first action.
+                observed_at = now
+            observation_age = now - observed_at
+            chunk_offset = observation_age / POLICY_PERIOD
+            if len(chunk) > 1 and chunk_offset + spec.steps > len(chunk) - 1:
+                self.pause(now, "Prediction too old for a full chunk. Policy paused.")
+                self.warning = (
+                    f"Observation age {observation_age * 1000:.0f} ms leaves only "
+                    f"{max(0.0, len(chunk) - 1 - chunk_offset):.1f} predicted actions; "
+                    f"need {spec.steps}."
+                )
+                return
+            blend_steps = min(HANDOFF_BLEND_STEPS, spec.steps)
+            previous = self.plan if self.plan is not None else Plan([self.waypoint], now)
+            self.plan = Plan(chunk, observed_at, now, previous, blend_steps * POLICY_PERIOD)
+            self.chunk_id = self.prediction_id
+            self.chunk_start = math.floor(chunk_offset)
+            self.knot = None
+            takeover_time = self.clock(now)
+        # Replan on a fresh observation once this plan has run its configured number of actions.
+        # Each plan is time-indexed, so it can take over as soon as it arrives.
+        replan_due = self.plan is None or (
+            self.fresh_observation
+            and now - self.plan.observed_at >= spec.steps * POLICY_PERIOD - CONTROL_PERIOD / 2
+        )
+        self.fresh_observation = False
+        if self.prediction is None and replan_due:
+            self.prediction_id += 1
             self.prediction = self.inference.submit(
                 self.predict,
                 self.policy,
                 tuple(self.history),
-                start,
+                self.clock(self.observed_at),
                 self.reset_policy,
+                self.observed_at,
             )
             self.reset_policy = False
-        if self.desired is not None:
-            self.waypoint, _ = self.motion.step(self.desired)
-            self.sent = self.arm.send(self.waypoint)
-        if self.desired is not None and not self.actions and now >= self.action_due:
-            self.notice = "Waiting for inference · tracking the last action."
+        dt = min(max(now - self.last_tick, 0.0), 2 * CONTROL_PERIOD)
+        self.last_tick = now
+        if self.plan is None:
+            self.trace.append(
+                Sample(
+                    self.clock(now),
+                    self.segment,
+                    False,
+                    None,
+                    tuple(self.waypoint),
+                    tuple(self.sent),
+                    tuple(self.measured),
+                    chunk_ready=ready,
+                )
+            )
+            return
+        desired, raw, overlap, weight = self.plan.evaluate(now)
+        position = self.plan.position(now)
+        knot = math.floor(position)
+        changed = knot != self.knot
+        self.knot = knot
+        self.chunk_step = max(1, knot - self.chunk_start + 1)
+        if changed:
+            outside = np.any((desired < self.arm.limits[:, 0]) | (desired > self.arm.limits[:, 1]))
+            self.warning = (
+                "Control target outside calibrated travel (not clipped)." if outside else ""
+            )
+        step = np.clip(desired - self.waypoint, -RUN_SPEED_LIMIT * dt, RUN_SPEED_LIMIT * dt)
+        self.waypoint = self.waypoint + step
+        self.velocity = step / dt if dt > 0 else np.zeros(len(JOINTS))
+        self.sent = self.arm.send(self.waypoint)
+        waiting = position >= len(self.plan.actions)
+        self.notice = (
+            "Waiting for inference · holding the last predicted action."
+            if waiting
+            else "Policy running."
+        )
         self.trace.append(
             Sample(
                 self.clock(now),
                 self.segment,
                 changed,
-                tuple(self.desired) if self.desired is not None else None,
+                tuple(desired),
                 tuple(self.waypoint),
                 tuple(self.sent),
                 tuple(self.measured),
+                chunk_offset,
+                observation_age,
+                blend_steps,
+                tuple(raw),
+                chunk_id=self.chunk_id,
+                chunk_step=self.chunk_step,
+                chunk_ready=ready,
+                chunk_takeover_time=takeover_time,
+                chunk_new_weight=weight,
+                overlap_desired=None if overlap is None else tuple(overlap),
+                waiting_for_chunk=waiting,
             )
         )
 
     @staticmethod
-    def predict(policy, history, elapsed, reset):
+    def predict(policy, history, elapsed, reset, observed_at):
         started = time.monotonic()
-        return policy.predict(history, elapsed, reset), time.monotonic() - started
+        chunk = policy.predict(history, elapsed, reset)
+        finished_at = time.monotonic()
+        return chunk, finished_at - started, observed_at, finished_at
 
     def return_tick(self, now):
         label, goal = self.route[0]

@@ -17,6 +17,12 @@ SIZE = (320, 240)
 STATE = "observation.state"
 FEATURES = {STATE: (6,)} | {f"observation.images.{view}": (3, 240, 320) for view in VIEWS}
 DEMO = "Built-in motion demo"
+# Servo firmware motion profile active for every GhostPath demonstration (its CONTROL settings).
+# The policy learned how far the measured state trails the goal under this profile, so trials
+# must reproduce it instead of inheriting whatever another tool last left in the registers.
+RECORDED_SPEED = np.array([50.0] * 5 + [48.0])  # degrees/s, gripper %/s
+RECORDED_ACCELERATION = np.full(len(JOINTS), 170.0)  # degrees/s², gripper %/s²
+GRIPPER_TORQUE_LIMIT = 500
 
 
 def positions(values):
@@ -59,16 +65,23 @@ class Checkpoint:
         )
 
     @property
-    def name(self):
+    def checkpoint_label(self):
         if self.path is None:
             return DEMO
         if self.path.name == "pretrained_model" and self.path.parent.parent.name == "checkpoints":
-            return f"{self.kind.upper()} · {self.path.parent.name} · {self.path.parents[3].name}"
-        return f"{self.kind.upper()} · {self.path.name}"
+            return f"{self.path.parent.name} · {self.path.parents[3].name}"
+        return f"{self.path.parent.name} / {self.path.name}"
+
+    @property
+    def name(self):
+        return f"{self.kind.upper()} · {self.checkpoint_label}" if self.path else DEMO
 
     def validate(self):
-        if not 1 <= self.steps <= self.max_steps:
-            raise ValueError(f"Action steps must be between 1 and {self.max_steps}.")
+        if not 1 <= self.steps < self.max_steps:
+            raise ValueError(
+                f"Action steps must be between 1 and {self.max_steps - 1}, leaving predicted "
+                "steps for inference latency and the handoff blend."
+            )
         if self.ensemble is not None and (
             self.steps != 1 or not np.isfinite(self.ensemble) or self.ensemble < 0
         ):
@@ -92,13 +105,34 @@ def discover_checkpoints():
     return found
 
 
+def checkpoints_for_model(checkpoints, kind):
+    baseline = Path("outputs", "blue-cube-baselines", kind, "checkpoints").resolve()
+    latest = (baseline / "last" / "pretrained_model").resolve()
+
+    def rank(spec):
+        if spec.path is None:
+            return False, False, -1, ""
+        step = spec.path.parent.name
+        return (
+            spec.path == latest,
+            spec.path.parent.parent == baseline,
+            int(step) if step.isascii() and step.isdecimal() else -1,
+            str(spec.path),
+        )
+
+    return sorted((spec for spec in checkpoints if spec.kind == kind), key=rank, reverse=True)
+
+
 class LeRobotPolicy:
     def __init__(self, spec):
         import torch
         from lerobot.configs.policies import PreTrainedConfig
         from lerobot.policies.factory import get_policy_class, make_pre_post_processors
 
-        overrides = {"device": spec.device, "n_action_steps": spec.steps}
+        # Predict the whole horizon: plans are time-indexed and blended, so the controller needs
+        # the actions beyond the replanning point. Temporal ensembling returns one action per call.
+        self.prediction_steps = spec.steps if spec.ensemble is not None else spec.max_steps
+        overrides = {"device": spec.device, "n_action_steps": self.prediction_steps}
         if spec.kind == "diffusion":
             overrides["num_inference_steps"] = spec.inference_steps
         else:
@@ -154,11 +188,14 @@ class LeRobotPolicy:
                 }
             )
             if self.spec.ensemble is None:
-                chunk = self.model.predict_action_chunk(batch)[:, : self.spec.steps]
+                chunk = self.model.predict_action_chunk(batch)[:, : self.prediction_steps]
             else:
                 chunk = self.model.select_action(batch)[:, None]
             actions = self.post(chunk).cpu().numpy()
-        if actions.shape != (1, self.spec.steps, len(JOINTS)) or not np.isfinite(actions).all():
+        if (
+            actions.shape != (1, self.prediction_steps, len(JOINTS))
+            or not np.isfinite(actions).all()
+        ):
             raise RuntimeError("Policy returned an invalid action chunk.")
         return actions[0]
 
@@ -171,7 +208,7 @@ class DemoPolicy:
         self.spec = spec
 
     def predict(self, observations, elapsed, reset):
-        ticks = elapsed + np.arange(self.spec.steps)[:, None] / 20
+        ticks = elapsed + np.arange(self.spec.max_steps)[:, None] / 20
         return np.sin(ticks * 1.5 + np.arange(6) * 0.55) * [34, 24, 30, 22, 35, 16] + [
             0,
             -12,
@@ -275,7 +312,7 @@ class LeRobotArm:
                     f"Specify a serial port. USB candidates: {', '.join(ports) or 'none'}."
                 )
             port = ports[0]
-        robot = SO101Follower(
+        self.robot = SO101Follower(
             SO101FollowerConfig(
                 port=port,
                 id=options.robot_id,
@@ -284,8 +321,8 @@ class LeRobotArm:
                 disable_torque_on_disconnect=False,
             )
         )
-        self.bus = robot.bus
-        calibration = robot.calibration
+        self.bus = self.robot.bus
+        calibration = self.robot.calibration
         self.calibration_hash = hashlib.sha256(
             json.dumps(
                 {name: asdict(value) for name, value in calibration.items()},
@@ -296,7 +333,7 @@ class LeRobotArm:
             set(calibration) != set(JOINTS)
             or self.calibration_hash != contract["robot"]["calibration_hash"]
         ):
-            raise ValueError(f"Training calibration does not match {robot.calibration_fpath}.")
+            raise ValueError(f"Training calibration does not match {self.robot.calibration_fpath}.")
         low = np.array([calibration[joint].range_min for joint in JOINTS])
         high = np.array([calibration[joint].range_max for joint in JOINTS])
         if np.any((low < 0) | (low >= high) | (high > 4095)) or any(
@@ -333,6 +370,7 @@ class LeRobotArm:
                 raise ValueError(
                     "Expected SO-101 servos configured for single-turn position control."
                 )
+            self.apply_recorded_profile()
             self.gains = tuple(self.register(f"{term}_Coefficient") for term in ("P", "I", "D"))
             indices = {"workspace": options.workspace, "wrist": options.wrist}
             for entry in contract["cameras"]:
@@ -363,6 +401,26 @@ class LeRobotArm:
 
     def close(self):
         self.stack.close()
+
+    def apply_recorded_profile(self):
+        """Write the demonstrations' firmware speed/acceleration profile; goals are unchanged."""
+        for register, values in (
+            ("Goal_Speed", np.maximum(1, np.floor(RECORDED_SPEED * self.scale))),
+            (
+                "Acceleration",
+                np.clip(np.floor(RECORDED_ACCELERATION * self.scale / 100), 1, 254),
+            ),
+            ("Goal_Time", np.zeros(len(JOINTS))),
+        ):
+            settings = {joint: int(value) for joint, value in zip(JOINTS, values, strict=True)}
+            self.bus.sync_write(register, settings, normalize=False)
+            if self.register(register) != settings:
+                raise RuntimeError(f"Could not verify the servo {register} profile.")
+        current = self.bus.read("Torque_Limit", "gripper", normalize=False, num_retry=1)
+        limit = min(GRIPPER_TORQUE_LIMIT, current)
+        self.bus.write("Torque_Limit", "gripper", limit, normalize=False, num_retry=1)
+        if self.bus.read("Torque_Limit", "gripper", normalize=False, num_retry=1) != limit:
+            raise RuntimeError("Could not verify the gripper torque limit.")
 
     def register(self, name):
         return self.bus.sync_read(name, normalize=False, num_retry=1)
