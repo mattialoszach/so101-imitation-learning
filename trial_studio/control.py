@@ -284,6 +284,7 @@ class Controller:
         self.elapsed = 0.0
         self.trace = Trace()
         self.frames = {}
+        self.recording = None
         self.measured = ()
         self.camera_due = 0.0
         self.segment = 0
@@ -346,6 +347,7 @@ class Controller:
         self.notice = notice or f"{label}. Arm holds its measured position."
 
     def fail(self, now, exc):
+        self.stop_recording()
         self.freeze(now)
         self.mode = "paused"
         self.motion = None
@@ -366,6 +368,7 @@ class Controller:
                 self.warning += f" Hold was not verified: {hold_error}"
 
     def disconnect(self, now):
+        self.stop_recording()
         self.freeze(now)
         try:
             if self.arm is not None:
@@ -394,7 +397,20 @@ class Controller:
             LOGGER.exception("Could not %s", command)
             self.fail(time.monotonic(), exc)
 
+    def stop_recording(self):
+        if self.recording is not None:
+            self.recording.stop()
+            self.recording = None
+
     def _handle(self, command, value, now):
+        if command in {"start_recording", "stop_recording"}:
+            self.stop_recording()
+            if command == "start_recording":
+                if self.arm is None or self.fault:
+                    value.stop()
+                else:
+                    self.recording = value
+            return
         if command in {"pause", "disconnect"}:
             if command == "disconnect":
                 self.disconnect(now)
@@ -548,6 +564,8 @@ class Controller:
                     if self.mode == "running":
                         self.pause(now, "Camera disconnected. Policy paused.")
                 else:
+                    if self.recording is not None:
+                        self.recording.submit(self.frames, now)
                     if self.mode == "running":
                         self.history.append((self.measured, self.frames))
                         self.observed_at = now
@@ -732,4 +750,5 @@ class Session:
                     control.handle(command, value, now)
                 self.status = control.status(time.monotonic())
         finally:
+            control.stop_recording()
             executor.shutdown(wait=False, cancel_futures=True)

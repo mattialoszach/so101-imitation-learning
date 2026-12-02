@@ -20,7 +20,8 @@ from .backends import (
     checkpoints_for_model,
     discover_checkpoints,
 )
-from .control import Session
+from .control import POLICY_PERIOD, Session
+from .recording import CameraRecording
 from .timeline import ACCENT, BG, MUTED, PANEL, PAUSE, PLOT, TEXT, Timeline
 
 CUTOFF_REMINDER = (
@@ -79,6 +80,10 @@ class Studio:
         self.last_frames = None
         self.last_display = None
         self.closing = self.exporting = self.connecting = False
+        self.recording = None
+        self.stopping_recording = False
+        self.recording_directory = Path("outputs/trial-studio/recordings")
+        self.recording_message = tk.StringVar(value=f"Folder: {self.recording_directory}")
         self.checkpoints = [spec for spec in discover_checkpoints() if args.simulate or spec.path]
         self.model_kinds = tuple(kind for kind in MODELS if args.simulate or kind != "demo")
         self.model_checkpoints = []
@@ -112,9 +117,9 @@ class Studio:
         self.build_poses(sidebar)
         workspace = ttk.Frame(layout)
         workspace.pack(side="left", fill="both", expand=True)
+        self.build_feedback(workspace)
         self.timeline = Timeline(workspace)
         self.timeline.pack(fill="both", expand=True)
-        self.build_feedback(workspace)
 
         self.select_model("demo" if args.simulate else "diffusion")
         if args.checkpoint is not None:
@@ -300,20 +305,109 @@ class Studio:
 
     def build_feedback(self, parent):
         band = ttk.Frame(parent, style="Panel.TFrame", padding=9)
-        band.pack(fill="x", pady=(7, 0))
+        band.pack(side="bottom", fill="x", pady=(7, 0))
+        previews = ttk.Frame(band, style="Panel.TFrame")
+        previews.pack(fill="x")
         for view in VIEWS:
-            tile = ttk.Frame(band, style="Panel.TFrame")
+            tile = ttk.Frame(previews, style="Panel.TFrame")
             tile.pack(side="left", padx=(0, 8))
             ttk.Label(tile, text=view.upper(), style="Muted.TLabel").pack(anchor="w")
             camera = tk.Canvas(tile, width=152, height=114, bg=PLOT, highlightthickness=0)
             camera.pack(pady=(3, 0))
             self.camera_labels[view] = camera
-        ttk.Label(band, text="SERVO FEEDBACK", style="Heading.TLabel").pack(
+        ttk.Label(previews, text="SERVO FEEDBACK", style="Heading.TLabel").pack(
             anchor="nw", pady=(0, 5)
         )
-        ttk.Label(band, textvariable=self.feedback, style="Muted.TLabel", justify="left").pack(
+        ttk.Label(previews, textvariable=self.feedback, style="Muted.TLabel", justify="left").pack(
             anchor="nw"
         )
+
+        bar = ttk.Frame(band, style="Panel.TFrame")
+        bar.pack(fill="x", pady=(5, 0))
+        self.record_views = {view: tk.BooleanVar(value=True) for view in VIEWS}
+        self.record_view_buttons = []
+        for view, variable in self.record_views.items():
+            button = ttk.Checkbutton(
+                bar,
+                text=view.title(),
+                variable=variable,
+                command=lambda: self.update_recording_controls(self.session.status),
+            )
+            button.pack(side="left", padx=(0, 6))
+            self.record_view_buttons.append(button)
+        self.record_button = ttk.Button(bar, command=self.toggle_recording)
+        self.record_button.pack(side="left", padx=(4, 4))
+        self.record_folder_button = ttk.Button(
+            bar, text="Save to…", command=self.choose_recording_folder
+        )
+        self.record_folder_button.pack(side="left")
+        ttk.Label(
+            band, textvariable=self.recording_message, style="Muted.TLabel", wraplength=650
+        ).pack(anchor="w")
+
+    def choose_recording_folder(self):
+        if self.session.status.mode != "paused" or self.recording is not None:
+            return
+        directory = filedialog.askdirectory(
+            parent=self.root,
+            title="Choose camera recording folder",
+            initialdir=self.recording_directory if self.recording_directory.is_dir() else Path.cwd(),
+            mustexist=True,
+        )
+        if directory:
+            self.recording_directory = Path(directory)
+            self.recording_message.set(f"Folder: {self.recording_directory}")
+
+    def toggle_recording(self):
+        status = self.session.status
+        if self.recording is not None:
+            if self.stopping_recording or self.recording.stopped.is_set():
+                return
+            self.stopping_recording = True
+            self.session.request("stop_recording")
+        else:
+            views = tuple(view for view, selected in self.record_views.items() if selected.get())
+            if not (views and status.connected and status.frames and not status.fault):
+                return
+            self.recording = CameraRecording(
+                self.recording_directory, views, round(1 / POLICY_PERIOD)
+            )
+            self.recording_message.set(f"● Recording {' + '.join(views)}")
+            self.session.request("start_recording", self.recording)
+        self.update_recording_controls(status)
+
+    def poll_recording(self):
+        recording = self.recording
+        if recording is None or not recording.result.done():
+            return
+        self.recording = None
+        self.stopping_recording = False
+        error = recording.result.exception()
+        if error is not None:
+            self.recording_message.set(f"Recording failed: {error}")
+            if self.closing:
+                messagebox.showerror("Camera recording failed", str(error), parent=self.root)
+        else:
+            paths = recording.result.result()
+            saved = str(paths[0]) if len(paths) == 1 else f"{len(paths)} MP4s to {paths[0].parent}"
+            dropped = f" ({recording.dropped} frames dropped)" if recording.dropped else ""
+            self.recording_message.set(f"Saved {saved}{dropped}")
+
+    def update_recording_controls(self, status):
+        active = self.recording is not None
+        saving = active and (self.stopping_recording or self.recording.stopped.is_set())
+        ready = status.connected and not status.fault and bool(status.frames)
+        selected = any(variable.get() for variable in self.record_views.values())
+        self.record_button.configure(
+            text="Saving…" if saving else "Stop recording" if active else "Record",
+            style="Pause.TButton" if active else "TButton",
+        )
+        if saving:
+            self.recording_message.set("Saving camera recording…")
+        self.enable(self.record_button, not saving and (active or (ready and selected)))
+        self.enable(self.record_folder_button, not active and status.mode == "paused")
+        for button in self.record_view_buttons:
+            self.enable(button, not active)
 
     def last_display_invalidated(self):
         self.last_display = None
@@ -616,6 +710,8 @@ class Studio:
         if key != self.last_display:
             self.last_display = key
             self.update_controls(status)
+        self.poll_recording()
+        self.update_recording_controls(status)
         self.clock.set(f"{status.elapsed:07.2f} s")
         self.timeline.refresh(status)
         self.update_feedback(status)
@@ -629,7 +725,12 @@ class Studio:
         if self.session.thread.is_alive():
             self.root.after(50, self.close)
         else:
-            self.root.destroy()
+            self.poll_recording()
+            if self.recording is not None:
+                self.notice.set("Closing · saving camera recording…")
+                self.root.after(50, self.close)
+            else:
+                self.root.destroy()
 
 
 def main():
