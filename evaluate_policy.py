@@ -24,7 +24,8 @@ def evaluate(checkpoint: Path, dataset_root: Path, device: str, stride: int) -> 
     (checkpoint / "config.json").resolve(strict=True)
     (dataset_root / "meta/info.json").resolve(strict=True)
     torch.manual_seed(1000)
-    config = PreTrainedConfig.from_pretrained(checkpoint, device=device)
+    config = PreTrainedConfig.from_pretrained(checkpoint, cli_overrides=[f"--device={device}"])
+    config.pretrained_backbone_weights = None
     policy = get_policy_class(config.type).from_pretrained(checkpoint, config=config).eval()
     preprocessor, postprocessor = make_pre_post_processors(
         policy.config,

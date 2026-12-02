@@ -150,8 +150,7 @@ class LeRobotPolicy:
             raise ValueError(
                 "Checkpoint features do not match the six-joint, two-camera SO-101 contract."
             )
-        if spec.kind == "act":
-            config.pretrained_backbone_weights = None
+        config.pretrained_backbone_weights = None
         self.model = get_policy_class(spec.kind).from_pretrained(spec.path, config=config).eval()
         self.pre, self.post = make_pre_post_processors(
             config,
