@@ -30,8 +30,8 @@ calibration lookup doesn't fit your setup.
    whenever torque is off. Teach and **Capture emergency waypoint** each time you
    connect, then choose **Hold here** and verify the arm is supporting itself.
 2. Click **Load checkpoint**. Start with the saved settings: eight actions per
-   chunk and ten denoising steps. Put the arm, cube and bowl in positions covered
-   by the demos before clicking **Play Policy**.
+   replan for both policies and ten denoising steps for Diffusion Policy. Put the
+   arm, cube and bowl in positions covered by the demos before clicking **Play Policy**.
 3. **Pause** or `Esc` asks the servos to hold their measured position. **Continue**
    replans rather than replaying old actions. **Finish / Rest** returns directly to
    rest. **Emergency Return via Waypoint** uses the taught waypoint before rest.
@@ -45,7 +45,7 @@ stopped, disconnected or closed.
 
 ## Training split
 
-The published checkpoint used three GhostPath exports, with episode `1` from the
+Both published checkpoints used three GhostPath exports, with episode `1` from the
 first and episode `12` from the second held out. To follow the same split with
 matching exports:
 

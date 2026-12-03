@@ -1,13 +1,17 @@
 # SO-101 cube pick and place
 
 I trained an SO-101 arm to pick up a blue cube and drop it into a bowl using
-[Diffusion Policy](https://diffusion-policy.cs.columbia.edu/) and LeRobot. The policy
-uses two cameras and the arm's joint positions. I trained it on 58 demos and kept
-two aside for validation.
+[ACT (Action Chunking with Transformers)](https://arxiv.org/abs/2304.13705) and
+[Diffusion Policy](https://diffusion-policy.cs.columbia.edu/). Both LeRobot policies
+use workspace and wrist cameras plus the arm's joint positions. I trained them on
+58 demos and kept two aside for validation.
 
-![SO-101 picking up a blue cube and dropping it into a bowl](assets/demo.gif)
+| [ACT checkpoint](https://huggingface.co/0xMattia/so101-cube-act) | [Diffusion Policy checkpoint](https://huggingface.co/0xMattia/so101-cube-diffusion) |
+| :---: | :---: |
+| ![ACT picking up a blue cube and dropping it into a bowl](assets/demo-act.gif) | ![Diffusion Policy picking up a blue cube and dropping it into a bowl](assets/demo.gif) |
+| 100,000 training steps | 20,000 training steps |
 
-*Workspace camera at 4× speed.*
+*Both demos show the workspace camera at 4× speed.*
 
 ## Try it
 
@@ -18,17 +22,18 @@ bash try_policy.sh --simulate
 ```
 
 The built-in demo moves a mock arm; it doesn't simulate grasping. To load the
-[trained checkpoint](https://huggingface.co/0xMattia/so101-cube-diffusion) instead:
+trained ACT checkpoint instead:
 
 ```sh
-uv run --locked --extra studio hf download 0xMattia/so101-cube-diffusion \
-  --local-dir outputs/so101-cube-diffusion
-bash try_policy.sh --simulate --checkpoint outputs/so101-cube-diffusion
+uv run --locked --extra studio hf download 0xMattia/so101-cube-act \
+  --local-dir outputs/so101-cube-act
+bash try_policy.sh --simulate --checkpoint outputs/so101-cube-act
 ```
 
-If you change **Device** (for example, to `cpu`), click **Load checkpoint** again.
-For real hardware, see the [Trial Studio guide](docs/trial-studio.md). The checkpoint
-is for the camera positions, arm calibration and workspace it was trained on.
+For Diffusion Policy, replace `so101-cube-act` with `so101-cube-diffusion` in both
+commands. If you change **Device**, click **Load checkpoint** again. For real
+hardware, see the [Trial Studio guide](docs/trial-studio.md). Each checkpoint is
+specific to the camera positions, arm calibration and workspace it was trained on.
 
 ## Train on your own demos
 
@@ -40,5 +45,7 @@ uv run --locked python prepare_dataset.py /path/to/export --holdouts 1,12
 bash train_policy.sh diffusion mps 20000 outputs/cube-diffusion
 ```
 
-Use `cuda` for an NVIDIA GPU. The scripts keep the prepared data and checkpoints
-under `data/` and `outputs/`.
+Pass `act` instead of `diffusion` to train ACT, or see the
+[Modal guide](docs/modal-training.md) to resume ACT training on a cloud GPU. Use
+`cuda` for an NVIDIA GPU. Prepared data and checkpoints stay under `data/` and
+`outputs/`.
