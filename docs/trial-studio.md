@@ -37,6 +37,16 @@ calibration lookup doesn't fit your setup.
    rest. **Emergency Return via Waypoint** uses the taught waypoint before rest.
    Neither route checks for collisions; clear the entire sweep first.
 
+**Auto cycle** (panel 04, off by default) watches the measured gripper for a grasp, then a
+release. It treats the gripper stalling above fully closed after closing from an open peak as
+a grasp, and opening about 6% past the hold level as a release. After *Rest after release*
+seconds it returns to rest, waits *Replay after rest* seconds so you can reset the cube, then
+restarts the policy as a new trial. **Pause** or `Esc` cancels at any point, including during
+the replay countdown. A missed grasp never triggers it. Each restart starts a fresh trace, so
+export the CSV before the next run begins if you need it. The thresholds in
+`trial_studio/cycle.py` were tuned on the 58 blue-cube demonstrations. Re-check them on
+your own gripper and object.
+
 **Export CSV** saves the full joint trace. Below the camera previews, select
 **Workspace**, **Wrist** or both, then click **Record**. You can change the folder
 while paused with **Save to…**; the default is `outputs/trial-studio/recordings/`.

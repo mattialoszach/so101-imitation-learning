@@ -24,6 +24,7 @@ from .backends import (
     read_rest,
     save_rest,
 )
+from .cycle import CycleSettings, ReleaseMonitor
 
 CONTROL_PERIOD = 1 / 60
 POLICY_PERIOD = 1 / 20
@@ -261,6 +262,7 @@ class Status:
     policy_settings: Checkpoint | None = None
     resumable: bool = False
     return_pending: bool = False
+    restarting: bool = False
     elapsed: float = 0.0
     trace: Trace = field(default_factory=Trace)
     measured: tuple = ()
@@ -289,6 +291,11 @@ class Controller:
         self.camera_due = 0.0
         self.segment = 0
         self.route = deque()
+        self.cycle = CycleSettings()
+        self.monitor = ReleaseMonitor()
+        self.release_at = self.resume_at = None
+        self.auto_resume = False
+        self.cycle_runs = 0
 
     def status(self, now):
         return Status(
@@ -305,6 +312,7 @@ class Controller:
             policy_settings=self.policy.spec if self.policy else None,
             resumable=self.resumable,
             return_pending=self.mode == "paused" and bool(self.route),
+            restarting=self.resume_at is not None,
             elapsed=self.clock(now),
             trace=self.trace,
             measured=tuple(self.measured),
@@ -338,7 +346,16 @@ class Controller:
             self.prediction.cancel()
             self.prediction = None
 
+    def cancel_cycle(self):
+        """Drop any pending automatic rest or replay; manual control always wins."""
+        waiting = self.resume_at is not None
+        self.release_at = self.resume_at = None
+        self.auto_resume = False
+        if waiting:
+            self.notice = "Automatic restart cancelled. The arm holds at rest."
+
     def pause(self, now, notice=None):
+        self.cancel_cycle()
         self.freeze(now)
         label = "Return paused" if self.mode == "returning" else "Paused"
         self.mode = "paused"
@@ -348,6 +365,7 @@ class Controller:
 
     def fail(self, now, exc):
         self.stop_recording()
+        self.cancel_cycle()
         self.freeze(now)
         self.mode = "paused"
         self.motion = None
@@ -369,6 +387,7 @@ class Controller:
 
     def disconnect(self, now):
         self.stop_recording()
+        self.cancel_cycle()
         self.freeze(now)
         try:
             if self.arm is not None:
@@ -411,6 +430,7 @@ class Controller:
                 else:
                     self.recording = value
             return
+        self.cancel_cycle()
         if command in {"pause", "disconnect"}:
             if command == "disconnect":
                 self.disconnect(now)
@@ -462,6 +482,9 @@ class Controller:
             self.arm.arm()
             self.notice = "Holding the measured position."
         elif command == "play":
+            if value is not None:
+                self.cycle = value
+            self.cycle_runs = 0
             self.play()
         elif command in {"finish", "emergency_return"}:
             self.return_to_rest(command == "emergency_return", now)
@@ -480,6 +503,7 @@ class Controller:
         self.notice = f"Rest pose ready · {source}. Verify the whole return sweep is clear."
 
     def play(self):
+        self.release_at = self.resume_at = None
         if self.route:
             self.start_return()
             return
@@ -502,6 +526,7 @@ class Controller:
             self.trace = Trace(self.policy.spec, self.connection.simulate)
             self.elapsed = self.segment = 0
             self.prediction_id = 0
+            self.monitor = ReleaseMonitor()
         self.segment += 1
         self.resumable = True
         self.plan = None
@@ -571,9 +596,12 @@ class Controller:
                         self.observed_at = now
                         self.fresh_observation = True
             if self.mode == "running":
-                self.run_tick(now)
+                if not self.watch_release(now):
+                    self.run_tick(now)
             elif self.mode == "returning":
                 self.return_tick(now)
+            elif self.resume_at is not None:
+                self.await_restart(now)
         except Exception as exc:
             LOGGER.exception("Control cycle failed")
             self.fail(time.monotonic(), exc)
@@ -664,7 +692,7 @@ class Controller:
         self.notice = (
             "Waiting for inference · holding the last predicted action."
             if waiting
-            else "Policy running."
+            else "Policy running." + self.cycle_note()
         )
         self.trace.append(
             Sample(
@@ -688,6 +716,46 @@ class Controller:
                 waiting_for_chunk=waiting,
             )
         )
+
+    def cycle_note(self):
+        if not self.cycle.enabled:
+            return ""
+        run = f" Run {self.cycle_runs + 1}." if self.cycle_runs else ""
+        if self.release_at is not None:
+            return f"{run} Release detected · returning to rest shortly."
+        return f"{run} {'Grasp detected.' if self.monitor.grasped else 'Watching for grasp.'}"
+
+    def watch_release(self, now):
+        """Return True once the release has been seen and the return to rest has started."""
+        if not self.cycle.enabled:
+            return False
+        if self.release_at is None:
+            if self.monitor.update(now, self.measured[-1]):
+                self.release_at = now
+            return False
+        if now - self.release_at < self.cycle.rest_delay:
+            return False
+        self.release_at = None
+        self.return_to_rest(False, now)
+        self.auto_resume = True
+        self.notice = "Released · returning to rest, then restarting. Pause / Esc cancels."
+        return True
+
+    def await_restart(self, now):
+        remaining = self.resume_at - now
+        if remaining > 0:
+            self.notice = (
+                f"Rest reached · restarting in {math.ceil(remaining)} s. "
+                "Reset the cube now; Pause / Esc cancels."
+            )
+            return
+        self.resume_at = None
+        self.cycle_runs += 1
+        try:
+            self.play()
+        except CommandError as exc:
+            self.cycle_runs = 0
+            self.warning = f"Automatic restart stopped: {exc}"
 
     @staticmethod
     def predict(policy, history, elapsed, reset, observed_at):
@@ -718,6 +786,9 @@ class Controller:
                 self.mode = "paused"
                 self.motion = None
                 self.notice = "Rest reached. The arm is holding; inspect or export the trace."
+                if self.auto_resume:
+                    self.auto_resume = False
+                    self.resume_at = now + self.cycle.resume_delay
 
 
 class Session:

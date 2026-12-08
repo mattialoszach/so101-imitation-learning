@@ -21,6 +21,7 @@ from .backends import (
     discover_checkpoints,
 )
 from .control import POLICY_PERIOD, Session
+from .cycle import CycleSettings
 from .recording import CameraRecording
 from .timeline import ACCENT, BG, MUTED, PANEL, PAUSE, PLOT, TEXT, Timeline
 
@@ -115,6 +116,7 @@ class Studio:
         self.build_connection(sidebar)
         self.build_policy(sidebar)
         self.build_poses(sidebar)
+        self.build_cycle(sidebar)
         workspace = ttk.Frame(layout)
         workspace.pack(side="left", fill="both", expand=True)
         self.build_feedback(workspace)
@@ -157,9 +159,7 @@ class Studio:
         self.phase_badge.pack(side="right", padx=14)
         bar = ttk.Frame(parent)
         bar.pack(fill="x", pady=(8, 5))
-        self.play_button = ttk.Button(
-            bar, style="Play.TButton", command=lambda: self.command("play")
-        )
+        self.play_button = ttk.Button(bar, style="Play.TButton", command=self.play)
         self.play_button.pack(side="left", padx=(0, 5))
         self.pause_button = ttk.Button(
             bar, text="Pause (Esc)", style="Pause.TButton", command=lambda: self.command("pause")
@@ -302,6 +302,52 @@ class Studio:
         )
         button.pack(fill="x", pady=(3, 6))
         self.pose_buttons.append(button)
+
+    def build_cycle(self, parent):
+        frame = panel(parent, "04   AUTO CYCLE")
+        self.cycle_enabled = tk.BooleanVar(value=False)
+        self.rest_delay = tk.StringVar(value="1.0")
+        self.resume_delay = tk.StringVar(value="3.0")
+        self.cycle_button = ttk.Checkbutton(
+            frame, text="Rest and replay after release", variable=self.cycle_enabled
+        )
+        self.cycle_button.pack(anchor="w")
+        fields = ttk.Frame(frame, style="Panel.TFrame")
+        fields.pack(fill="x", pady=(4, 0))
+        self.cycle_fields = []
+        for row, (label, variable) in enumerate(
+            (
+                ("Rest after release (s)", self.rest_delay),
+                ("Replay after rest (s)", self.resume_delay),
+            )
+        ):
+            ttk.Label(fields, text=label, style="Muted.TLabel").grid(row=row, column=0, sticky="w")
+            entry = ttk.Entry(fields, textvariable=variable, width=6)
+            entry.grid(row=row, column=1, sticky="e", pady=1)
+            self.cycle_fields.append(entry)
+        fields.columnconfigure(0, weight=1)
+
+    def cycle_settings(self):
+        try:
+            return CycleSettings(
+                self.cycle_enabled.get(),
+                float(self.rest_delay.get()),
+                float(self.resume_delay.get()),
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"Check the auto-cycle delays: {exc}"
+                if "Cycle delays" in str(exc)
+                else "Check the auto-cycle delays: enter numbers of seconds."
+            ) from exc
+
+    def play(self):
+        try:
+            cycle = self.cycle_settings()
+        except ValueError as exc:
+            self.local_message.set(str(exc))
+            return
+        self.command("play", cycle)
 
     def build_feedback(self, parent):
         band = ttk.Frame(parent, style="Panel.TFrame", padding=9)
@@ -595,7 +641,10 @@ class Studio:
         self.torque_button.configure(text="Release torque" if status.torque else "Hold here")
         for button in [*self.pose_buttons, self.torque_button]:
             self.enable(button, healthy and paused)
-        self.enable(self.pause_button, not paused)
+        self.enable(self.pause_button, not paused or status.restarting)
+        self.enable(self.cycle_button, paused)
+        for entry in self.cycle_fields:
+            self.enable(entry, paused)
         self.enable(self.finish_button, healthy and bool(status.rest) and (paused or running))
         self.enable(
             self.emergency_button, healthy and paused and bool(status.rest) and status.emergency
@@ -705,6 +754,7 @@ class Studio:
             status.policy_settings,
             status.resumable,
             status.return_pending,
+            status.restarting,
             status.trace,
         )
         if key != self.last_display:
